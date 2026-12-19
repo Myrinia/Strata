@@ -3150,6 +3150,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         gr_silu(lo, lo16, nb, m.cs);
         m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
         gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
+        m.gemm.xq_invalidate();   // mixed_h written (MTP head)
         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
@@ -5077,6 +5078,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                     } else {
                         to_f16(emb, e16, nb * N, m.cs);
+                        m.gemm.xq_invalidate();   // e16 written
                         m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                     }
@@ -5127,6 +5129,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+                m.gemm.xq_invalidate();   // SPEC 6.2: new layer half - every activation buffer may differ
                 // STRATA_HC_Q8 without a bf16 copy: dequantized lazily below only if direct sm_61 Q8_0 MMQ does not take it
                 core::WeightRef wd_q8{}, wu_q8{};
                 pt.mark(kPfHc, cs);
@@ -5136,11 +5139,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo, xf16);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx, xf16);
+                m.gemm.xq_invalidate();   // xn16 (re)written
                 normed = false;
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
-                if (wd->hc_q8 && ldx == D && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 32) {
+                if (wd->hc_q8 && ldx == D && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 16) {
                     hdown = m.gemm.hc_q8_mmq(m.xn16, wd->hc_q8, m.lo, T, LR, D, 0, xf16);
                 }
                 if (!hdown && !wd->data && wd->hc_q8) {
@@ -5164,10 +5168,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                m.gemm.xq_invalidate();   // lo16 written
                 pt.mark(kPfHcUp, cs);
                 bool upmixed = false;
                 bool hup_q8 = false;
-                if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 32) {
+                if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 16) {
                     hup_q8 = m.gemm.hc_q8_mmq(m.lo16, wu->hc_q8, m.gated, T, D, LR, 0, false);
                 }
                 if (!hup_q8 && !wu->data && wu->hc_q8) {
@@ -5214,6 +5219,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+                m.gemm.xq_invalidate();   // mixed_h written (gr_mix / gr_mix_r / gr_upmix above)
 
                 if (wd_q8.data) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
                 if (wu_q8.data) core::NativeDense::hc_bf16_release(m.cs, 1, 0);
@@ -5262,6 +5268,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+                    m.gemm.xq_invalidate();   // y_h written (gdn_recurrence / fused gdn)
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
@@ -5625,6 +5632,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                    m.gemm.xq_invalidate();   // attn_h written
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
@@ -5704,6 +5712,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
+                        m.gemm.xq_invalidate();   // sh_h written
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
@@ -7787,10 +7796,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_write_cvec_norm_rs(m.R, m.bo, m.inj, HC, cv_dir + l * N, cv_s + l, cv_on,
                                           strata::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16);
+                    m.gemm.xq_invalidate();   // xn16 written by the fused write+norm
                     normed = true;
                 } else if (wnn) {
                     gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
                                      m.xn16_lo, ldx, xf16);
+                    m.gemm.xq_invalidate();   // xn16 written by the fused write+norm
                     normed = true;
                 } else {
                     gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
@@ -9185,6 +9196,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 }
                 m.mixed = lb.mixed + t0 * N;
                 m.mixed_h = lb.mixed_h + t0 * N;   // the FFN half's FP16 rows stay for the layer's FP16 expert pass
+                m.gemm.xq_invalidate();   // SPEC 6.2: new sub-chunk - every activation buffer may differ
                 m.inj = lb.inj + t0 * HC;
                 float* const acc = lb.acc + t0 * N;
                 if (l == 0) {
@@ -9321,6 +9333,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                         } else {
                             to_f16(emb, e16, nb * N, cs);
+                            m.gemm.xq_invalidate();   // e16 written
                             m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
                             to_bf16(emb, e16, nb * N, cs, e16_lo);
                         }
@@ -9367,6 +9380,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                           *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                     if (!wn || !wd || !wu || !wi) return false;
+                    m.gemm.xq_invalidate();   // SPEC 6.2: new layer half - every activation buffer may differ
                     // STRATA_HC_Q8 without a bf16 copy (0.2.2's run_impl): dequantized lazily only if direct sm_61 Q8_0 MMQ declines
                     core::WeightRef wd_q8{}, wu_q8{};
                     // the stream is not optional: under STRATA_HC_REQ8 bf16_proj expands the int8 codes into one static
@@ -9374,9 +9388,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     pt.mark(kPfHc, cs);
                     if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
                     else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                    m.gemm.xq_invalidate();   // xn16 (re)written
                     normed = false;
                     bool hdown_q8 = false;
-                    if (wd->hc_q8 && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 32) {
+                    if (wd->hc_q8 && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 16) {
                         hdown_q8 = m.gemm.hc_q8_mmq(m.xn16, wd->hc_q8, m.lo, T, LR, D, 0, false);
                     }
                     if (!hdown_q8) {
@@ -9389,8 +9404,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
                     }
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
+                    m.gemm.xq_invalidate();   // lo16 written
                     bool hup_q8 = false;
-                    if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 32) {
+                    if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 16) {
                         hup_q8 = m.gemm.hc_q8_mmq(m.lo16, wu->hc_q8, m.gated, T, D, LR, 0, false);
                     }
                     if (!hup_q8) {
@@ -9406,6 +9422,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
                     else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
                                   m.mixed_bf_lo);
+                    m.gemm.xq_invalidate();   // mixed_h written
                     if (wd_q8.data) core::NativeDense::hc_bf16_release(cs, 0, 0);
                     if (wu_q8.data) core::NativeDense::hc_bf16_release(cs, 1, 0);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -9443,6 +9460,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfGdnRec, cs);
                         if (!fused_gdn)
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                        m.gemm.xq_invalidate();   // y_h written
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;
@@ -9577,6 +9595,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                        m.gemm.xq_invalidate();   // attn_h written
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                         ++qsa_index;
                     } else {
@@ -9593,6 +9612,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
+                        m.gemm.xq_invalidate();   // sh_h written
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
@@ -9609,6 +9629,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (wnn) {
                         gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
                                          m.xn16_lo);
+                        m.gemm.xq_invalidate();   // xn16 written by the fused write+norm
                         normed = true;
                     } else {
                         gr_write(m.R, m.bo, m.inj, HC, T, cs);

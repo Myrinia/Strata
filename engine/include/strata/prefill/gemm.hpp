@@ -264,6 +264,17 @@ void gemm_set_f16_range(bool on);
 bool gemm_f16_range_read(float max_abs[2], unsigned long long over[2], bool reset);
 
 
+/// SPEC 6.2: what one Gemm's dequant scratch holds as quantized activations (Xq/Xd/Xs) from the last sm_61 MMQ run.
+struct XqCacheState {
+    uint64_t epoch = 0;   // 0 = nothing reusable
+    const void* X = nullptr;
+    int64_t T = 0, K = 0;
+    void* stream = nullptr;
+    bool x_bf16 = false, has_min = false;
+    const void* scratch = nullptr;
+    int64_t scratch_elems = 0;
+};
+
 class Gemm {
 public:
     Gemm() = default;
@@ -323,6 +334,10 @@ public:
     /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
     bool set_dequant_side(uint16_t* scratch2, std::string& err);
 
+    /// SPEC 6.2: the activation buffer(s) the MMQ projections read were (or may have been) written: the next MMQ
+    /// run must quantize X again.  Call after every write of any buffer passed to native() / hc_q8_mmq().
+    void xq_invalidate() { ++xq_epoch_; }
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -336,6 +351,8 @@ private:
                   float beta, bool from_native);
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
+    uint64_t xq_epoch_ = 1;
+    XqCacheState xq_cache_;   // per instance; dropped whenever anything else may write scratch_
     void* workspace_ = nullptr;
     bool external_ = false;
     // STRATA_DEQUANT_SIDE (set_dequant_side): the second scratch, the side stream and, per scratch, "the dequant

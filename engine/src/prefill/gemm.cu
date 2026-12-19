@@ -1112,6 +1112,7 @@ void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
 void gemm_set_dense_f32(int) {}
 #endif
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
+    xq_cache_.epoch = 0;   // SPEC 6.2: this path may write scratch_
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};
     if (!hipblaslt_state_ || N != 320 || K != 10240 || T < 1) {
@@ -1249,6 +1250,7 @@ __global__ void f16_to_bf16_kernel(const __half* __restrict__ in, uint16_t* __re
 }
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx, bool x_f16) {
+    xq_cache_.epoch = 0;   // SPEC 6.2: this path may write scratch_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
@@ -1442,6 +1444,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                     float beta, bool from_native) {
+    xq_cache_.epoch = 0;   // SPEC 6.2: this path may write scratch_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
@@ -1702,6 +1705,7 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
 }
 #endif
 void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    xq_cache_.epoch = 0;   // SPEC 6.2: this path may write scratch_
 #if defined(__HIPCC__)
     const float one = 1.0f, zero = 0.0f;
     bool done = false;
@@ -1772,7 +1776,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    if ((ldx == 0 || ldx == K) && (beta == 0.0f || beta == 1.0f) && T >= 32 && N >= 64 && K >= 256 &&
+    if ((ldx == 0 || ldx == K) && (beta == 0.0f || beta == 1.0f) && T >= 16 && N >= 64 && K >= 256 &&
         (K & 255) == 0 && strata::prefill::mmq_sm61::enabled()) {
         in.cc = current_cc();
         if (in.cc == 61 && strata::prefill::mmq_sm61::shape_ok(ggml_type, W_blocks, T, N, K, scratch_elems_))
@@ -1829,11 +1833,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     if (plan.has(GemmRoute::NativeSm61Mmq) &&
         strata::prefill::mmq_sm61::run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta,
-                                       scratch_, scratch_elems_, (cudaStream_t) stream_)) {
+                                       scratch_, scratch_elems_, (cudaStream_t) stream_, false, &xq_cache_, xq_epoch_)) {
         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
         return;
     }
 #endif
+    xq_cache_.epoch = 0;   // SPEC 6.2: the paths below dequantize into scratch_
 #if !defined(__HIPCC__)
     if (plan.has(GemmRoute::NativeNvFp4) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
@@ -1979,7 +1984,8 @@ bool Gemm::hc_q8_mmq(const uint16_t* X, const void* W_q8, float* Y, int64_t T, i
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
     if (W_q8 == nullptr || !strata::prefill::mmq_sm61::hc_q8_enabled() || current_cc() != 61) return false;
     if (!strata::prefill::mmq_sm61::run(X, 8, W_q8, Y, T, N, K, ldy, 0.0f,
-                                        scratch_, scratch_elems_, (cudaStream_t) stream_, !x_f16))
+                                        scratch_, scratch_elems_, (cudaStream_t) stream_, !x_f16,
+                                        &xq_cache_, xq_epoch_))
         return false;
     if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
     static std::atomic<bool> said_hc{false};

@@ -602,6 +602,69 @@ void dot_rows_once(const uint8_t* w, size_t row_bytes, int n, const void* const*
     }
 }
 
+// Gate+Up strip: one yv load feeds both rows' accumulators (S <= 2: 2 x S integer accumulators stay in YMM regs).  Per token the
+// integer sums and the fma chain are exactly once_strip's for each row, so gate and up are bit-identical to separate row_dot_once.
+template <int S> STRATA_ROWS_FN
+inline void once_strip_gu(const __m256i* gg, const __m256i* gsg, const __m256i* gsc, const __m256i* ug, const __m256i* usg,
+                          const __m256i* usc, int i, const block_q8_K* const* y, float dxg, float dxu, __m256* accg,
+                          __m256* accu) {
+    __m256i ag[S], au[S];
+    for (int t = 0; t < S; ++t) ag[t] = au[t] = _mm256_setzero_si256();
+    for (int k = 0; k < 8; ++k)
+        for (int t = 0; t < S; ++t) {
+            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * k));
+            ag[t] = madd_add(ag[t], _mm256_maddubs_epi16(gg[k], _mm256_sign_epi8(yv, gsg[k])), gsc[k]);
+            au[t] = madd_add(au[t], _mm256_maddubs_epi16(ug[k], _mm256_sign_epi8(yv, usg[k])), usc[k]);
+        }
+    for (int t = 0; t < S; ++t) {
+        const float yd = y[t][i].d;
+        accg[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxg * yd), _mm256_cvtepi32_ps(ag[t]), accg[t]);
+        accu[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxu * yd), _mm256_cvtepi32_ps(au[t]), accu[t]);
+    }
+}
+
+// Gate row and Up row against T <= MAXT tokens in ONE block loop: block i of both is decoded, then the activations' block i
+// (T x 292 B, hot in L1d) serves both - y is streamed once per row pair instead of twice.  MAXT = 8 halves the accumulator stack.
+template <int TY, int MAXT> STRATA_ROWS_FN
+inline void gu_row_dot_once(const uint8_t* grow, const uint8_t* urow, int nblocks, const block_q8_K* const* y, int T,
+                            float* gres, float* ures) {
+    const int pf = prefetch_distance();
+    __m256 accg[MAXT], accu[MAXT];
+    for (int t = 0; t < T; ++t) accg[t] = accu[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* gb = grow + (size_t) i * Fmt32<TY>::bytes;
+        const uint8_t* ub = urow + (size_t) i * Fmt32<TY>::bytes;
+        rows_ahead(gb, pf);
+        rows_ahead(ub, pf);
+        __m256i gg[8], gsg[8], gsc[8], ug[8], usg[8], usc[8];
+        for (int j = 0; j < 4; ++j)
+            for (int half = 0; half < 2; ++half) {
+                Fmt32<TY>::decode(gb, j, half, gg[2 * j + half], gsg[2 * j + half], gsc[2 * j + half]);
+                Fmt32<TY>::decode(ub, j, half, ug[2 * j + half], usg[2 * j + half], usc[2 * j + half]);
+            }
+        const float dxg = h2f(u16(gb)) * Fmt32<TY>::K;
+        const float dxu = h2f(u16(ub)) * Fmt32<TY>::K;
+        int t0 = 0;
+        for (; t0 + 2 <= T; t0 += 2)
+            once_strip_gu<2>(gg, gsg, gsc, ug, usg, usc, i, y + t0, dxg, dxu, accg + t0, accu + t0);
+        if (t0 < T) once_strip_gu<1>(gg, gsg, gsc, ug, usg, usc, i, y + t0, dxg, dxu, accg + t0, accu + t0);
+    }
+    for (int t = 0; t < T; ++t) {
+        gres[t] = hsum8(accg[t]);
+        ures[t] = hsum8(accu[t]);
+    }
+}
+
+template <int TY, int MAXT> STRATA_ROWS_FN
+void gu_rows_once_n(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const block_q8_K* const* y, int tt,
+                    float* const* ff, int r0, int r1) {
+    float g[MAXT], u[MAXT];
+    for (int r = r0; r < r1; ++r) {
+        gu_row_dot_once<TY, MAXT>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, nb, y, tt, g, u);
+        for (int t = 0; t < tt; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
 template <int TY> STRATA_ROWS_FN
 void gu_rows_once(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int T, float* const* ff,
                   int r0, int r1) {
@@ -610,12 +673,8 @@ void gu_rows_once(const uint8_t* blob, size_t gu_row, size_t up_off, int n, cons
         const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
         const block_q8_K* y[kOnceTokens];
         for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
-        float g[kOnceTokens], u[kOnceTokens];
-        for (int r = r0; r < r1; ++r) {
-            row_dot_once<TY>(blob + (size_t) r * gu_row, nb, y, tt, g);
-            row_dot_once<TY>(blob + up_off + (size_t) r * gu_row, nb, y, tt, u);
-            for (int t = 0; t < tt; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
-        }
+        if (tt <= 8) gu_rows_once_n<TY, 8>(blob, gu_row, up_off, nb, y, tt, ff + t0, r0, r1);
+        else gu_rows_once_n<TY, kOnceTokens>(blob, gu_row, up_off, nb, y, tt, ff + t0, r0, r1);
     }
 }
 

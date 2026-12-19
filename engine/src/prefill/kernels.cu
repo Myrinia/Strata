@@ -173,7 +173,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
         s = fmaf(x, sigm(g[j]), s);
     }
     s /= (float) HC;
-    mixed[i] = s;
+    if (mixed) mixed[i] = s;
     if (mixed16) {
         const uint16_t h = act16(s);
         mixed16[i] = h;
@@ -215,8 +215,10 @@ __global__ void gr_mix_r_kernel_vec8(const float* __restrict__ R, const float* _
     const float inv_hc = 1.0f / (float) HC;
     s0.x *= inv_hc; s0.y *= inv_hc; s0.z *= inv_hc; s0.w *= inv_hc;
     s1.x *= inv_hc; s1.y *= inv_hc; s1.z *= inv_hc; s1.w *= inv_hc;
-    reinterpret_cast<float4*>(mixed + i)[0] = s0;
-    reinterpret_cast<float4*>(mixed + i)[1] = s1;
+    if (mixed) {   // nullptr: the caller has no FP32 consumer of this half-layer's mix (skips T*N*4 bytes of VRAM writes)
+        reinterpret_cast<float4*>(mixed + i)[0] = s0;
+        reinterpret_cast<float4*>(mixed + i)[1] = s1;
+    }
     if (mixed16) {
         const uint16_t h0 = act16(s0.x), h1 = act16(s0.y), h2 = act16(s0.z), h3 = act16(s0.w);
         const uint16_t h4 = act16(s1.x), h5 = act16(s1.y), h6 = act16(s1.z), h7 = act16(s1.w);
