@@ -5144,8 +5144,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
-                if (wd->hc_q8 && ldx == D && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 16) {
-                    hdown = m.gemm.hc_q8_mmq(m.xn16, wd->hc_q8, m.lo, T, LR, D, 0, xf16);
+                if (wd->hc_q8 && ldx == D && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 32) {
+                    hdown =m.gemm.hc_q8_mmq(m.xn16, wd->hc_q8, m.lo, T, LR, D, 0, xf16);
                 }
                 if (!hdown && !wd->data && wd->hc_q8) {
                     wd_q8 = *wd;
@@ -5172,10 +5172,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcUp, cs);
                 bool upmixed = false;
                 bool hup_q8 = false;
-                if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 16) {
+                if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 32) {
                     hup_q8 = m.gemm.hc_q8_mmq(m.lo16, wu->hc_q8, m.gated, T, D, LR, 0, false);
                 }
-                if (!hup_q8 && !wu->data && wu->hc_q8) {
+                if (!hup_q8 &&!wu->data && wu->hc_q8) {
                     wu_q8 = *wu;
                     wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
                     if (!wu_q8.data) { err = "prefill: the Q8_0 hyper-connection up projection could not be dequantized"; return false; }
@@ -9393,7 +9393,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     m.gemm.xq_invalidate();   // xn16 (re)written
                     normed = false;
                     bool hdown_q8 = false;
-                    if (wd->hc_q8 && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 16) {
+                    if (wd->hc_q8 && !m.xn16_lo && wd->ne0 == D && wd->ne1 == LR && T >= 32) {
                         hdown_q8 = m.gemm.hc_q8_mmq(m.xn16, wd->hc_q8, m.lo, T, LR, D, 0, false);
                     }
                     if (!hdown_q8) {
@@ -9408,7 +9408,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
                     m.gemm.xq_invalidate();   // lo16 written
                     bool hup_q8 = false;
-                    if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 16) {
+                    if (wu->hc_q8 && !m.lo16_lo && wu->ne0 == LR && wu->ne1 == D && T >= 32) {
                         hup_q8 = m.gemm.hc_q8_mmq(m.lo16, wu->hc_q8, m.gated, T, D, LR, 0, false);
                     }
                     if (!hup_q8) {

@@ -621,7 +621,7 @@ inline bool type_supported(int ggml_type) {
 inline bool shape_ok(int ggml_type, const void* W_blocks, int64_t T, int64_t N, int64_t K,
                      int64_t scratch_elems) {
     if (!type_supported(ggml_type)) return false;
-    if (T < 16 || N < 64 || K < 256 || (K & 255) != 0) return false;
+    if (T < 32 || N < 64 || K < 256 || (K & 255) != 0) return false;
     if (ggml_type == 23 && ((uintptr_t) W_blocks & 7u) != 0) return false;
     if ((ggml_type == 12 || ggml_type == 13) && ((uintptr_t) W_blocks & 15u) != 0) return false;
     if ((ggml_type == 14 || ggml_type == 20 || ggml_type == 8) && ((uintptr_t) W_blocks & 1u) != 0) return false;
@@ -697,7 +697,7 @@ inline bool run(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y
         }
 
         // BM=32 tile for short slices (16 <= ts < 32), BM=64 otherwise.
-        const bool bm32 = ts < 32;
+        const bool bm32 = ts <= 32;
         const dim3 ggrid((unsigned) ((N + 127) / 128), (unsigned) ((ts + (bm32 ? 31 : 63)) / (bm32 ? 32 : 64)));
         float* Y_sl = Y + t0 * ldy;
         const bool swp_env = swpipe_enabled();

@@ -1776,7 +1776,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    if ((ldx == 0 || ldx == K) && (beta == 0.0f || beta == 1.0f) && T >= 16 && N >= 64 && K >= 256 &&
+    if ((ldx == 0 || ldx == K) && (beta == 0.0f || beta == 1.0f) && T >= 32 && N >= 64 && K >= 256 &&
         (K & 255) == 0 && strata::prefill::mmq_sm61::enabled()) {
         in.cc = current_cc();
         if (in.cc == 61 && strata::prefill::mmq_sm61::shape_ok(ggml_type, W_blocks, T, N, K, scratch_elems_))
