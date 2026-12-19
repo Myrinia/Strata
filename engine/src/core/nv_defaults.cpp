@@ -213,7 +213,23 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_SCORES_THREAD", "1"},
             {"STRATA_TOPK_SAMPLE", "1"},
             {"STRATA_SELECT_LONG", "1"},
+            {"STRATA_GDN_PIPE", "1"},
+            {"STRATA_SKIP_DEAD_PCIE_WAIT", "1"},
         };
+        // Master switch: the proven sm_61 turbo set. Explicit env vars still win (the apply loop skips set variables).
+        if (const char* tv = std::getenv("STRATA_SM61_TURBO"); tv != nullptr && tv[0] == '1' && tv[1] == '\0') {
+            static const char* const turbo[][2] = {
+                {"STRATA_DENSE_MMQ", "1"}, {"STRATA_HC_PREFILL_Q8_MMQ", "1"}, {"STRATA_MMQ_SWPIPE", "1"},
+                {"STRATA_KQ_KQUANT_DP4A", "1"}, {"STRATA_I8_Q4K_DOWN", "1"}, {"STRATA_GR_DP4A_SM61", "1"},
+                {"STRATA_QSA_INT8_DP4A", "1"}, {"STRATA_SELECT_SIMT", "4"}, {"STRATA_GDN_PIPE", "1"},
+                {"STRATA_SKIP_DEAD_PCIE_WAIT", "1"},
+            };
+            for (const auto& kv : turbo) {
+                bool have = false;
+                for (const auto& e : t) if (e.first == kv[0]) { have = true; break; }
+                if (!have) t.emplace_back(kv[0], kv[1]);
+            }
+        }
     } else if (mj == 12 && mn == 1) {
         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
         // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.

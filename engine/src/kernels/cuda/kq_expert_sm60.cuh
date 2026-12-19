@@ -12,6 +12,7 @@
 //   accumulation order differs (< 1e-6 rel L2).
 #pragma once
 #include <cuda_fp16.h>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -447,6 +448,19 @@ __device__ __forceinline__ void eval_iqxs_row(const uint8_t* row, const uint4* s
     }
 }
 
+static_assert(offsetof(block_q8_1, qs) % 4 == 0 && sizeof(block_q8_1) % 4 == 0,
+              "block_q8_1::qs must be 4-byte aligned for the packed 32-bit SwiGLU store");
+
+// Warp-wide (all 32 lanes must call): lane l's int8 -> byte (l & 3) of word l >> 2, one 32-bit store per 4 lanes.
+__device__ __forceinline__ void store_q8_qs_packed(block_q8_1* y, int8_t q, int lane) {
+    const uint32_t b0 = (uint32_t) (uint8_t) q;
+    const uint32_t b1 = __shfl_down_sync(0xffffffffu, b0, 1);
+    const uint32_t b2 = __shfl_down_sync(0xffffffffu, b0, 2);
+    const uint32_t b3 = __shfl_down_sync(0xffffffffu, b0, 3);
+    if ((lane & 3) == 0)
+        reinterpret_cast<uint32_t*>(y->qs)[lane >> 2] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
 // Fused gate + up + SwiGLU + q8_1 kernel for Q4_K (12), Q5_K (13), Q6_K (14), IQ4_NL (20).
 // Grid-stride over groups supports both VRAM-resident and PCIe-streamed calls.
 template<int TG, bool FUSED, int NCM = GuCfg<TG>::NCM>
@@ -599,7 +613,7 @@ gu_kernel_xmad(const unsigned long long* __restrict__ grp_ptr,
                     const float dq = q8_1_finite(amax / 127.0f);
                     const int8_t q = q8_1_quant(xi, dq, amax);
                     block_q8_1* y = hq + std::size_t(c0 + warp) * hb + blockIdx.x;
-                    y->qs[lane] = q;
+                    store_q8_qs_packed(y, q, lane);
                     if (lane == 0) y->ds = q8_1_ds(dq, sum);
                 } else {
                     gate[std::size_t(c0 + warp) * L.n_ff + r0 + lane] = gg;
@@ -798,7 +812,7 @@ gu_kernel_dp4a_iq4(const unsigned long long* __restrict__ grp_ptr,
                     const float dq = q8_1_finite(amax / 127.0f);
                     const int8_t q = q8_1_quant(xi, dq, amax);
                     block_q8_1* y = hq + std::size_t(c0 + warp) * hb + blockIdx.x;
-                    y->qs[lane] = q;
+                    store_q8_qs_packed(y, q, lane);
                     if (lane == 0) y->ds = q8_1_ds(dq, sum);
                 } else {
                     gate[std::size_t(c0 + warp) * L.n_ff + r0 + lane] = gg;

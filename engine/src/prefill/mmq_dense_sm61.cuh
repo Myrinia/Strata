@@ -599,7 +599,8 @@ inline bool run(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y
         }
         switch (ggml_type) {
             case 23:
-                detail::gemm_dp4a_sm61_kernel<23, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
+                if (swp) detail::gemm_dp4a_sm61_kernel<23, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
+                else detail::gemm_dp4a_sm61_kernel<23, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
                 break;
             case 12:
                 if (swp) detail::gemm_dp4a_sm61_kernel<12, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
@@ -614,7 +615,8 @@ inline bool run(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y
                 else detail::gemm_dp4a_sm61_kernel<14, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
                 break;
             case 20:
-                detail::gemm_dp4a_sm61_kernel<20, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
+                if (swp) detail::gemm_dp4a_sm61_kernel<20, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
+                else detail::gemm_dp4a_sm61_kernel<20, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
                 break;
             case 8:
                 if (swp) detail::gemm_dp4a_sm61_kernel<8, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);

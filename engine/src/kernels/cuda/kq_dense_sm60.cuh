@@ -1029,7 +1029,9 @@ __global__ void kernel_kquant_dp4a(const uint8_t* __restrict__ wq, const Q81Bloc
 }
 
 inline int lanes_for(int n_in, int n_out) {
-    if (n_out <= 1024) return 32;
+    // n_in <= 512: <= 8 work units (4 per 256-blk) in a single tile -> TPR=8 reduces the same 8 partials in the same
+    // xor tree as TPR=32 (lanes 8..31 only held +0), so the result is unchanged and 24/32 lanes are no longer idle.
+    if (n_out <= 1024) return n_in <= 512 ? 8 : 32;
     return n_in >= 4096 ? 16 : 8;
 }
 

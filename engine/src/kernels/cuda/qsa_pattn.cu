@@ -60,6 +60,7 @@ static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               (G == 12 || G == 8),
               "qsa_pattn is compiled for core/geometry.hpp (G=12 or G=8)");
 constexpr int CHUNK = 64;
+constexpr int SP_STRIDE = CHUNK + 4;   // padded sp rows: removes bank conflicts on per-head column access
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int NSC = HD / KV_Q8_GROUP;   // scales per row (4)
@@ -160,7 +161,7 @@ __device__ __forceinline__ float dot8(const float (&k8)[8], const float4& qa, co
 }
 template <int UNR = 1>
 __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float4 (&qb)[G], const int8_t (*sk)[HD],
-                                              const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
+                                              const float (*sks)[NSC], const long long* srow, float (*sp)[SP_STRIDE],
                                               int n_here, float scale, int warp, int lane) {
     const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
     const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
@@ -234,7 +235,7 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
     float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
     __shared__ __align__(16) int8_t sk[CHUNK][HD];
     __shared__ __align__(16) float sks[CHUNK][NSC];
-    __shared__ float sp[G][CHUNK];
+    __shared__ float sp[G][SP_STRIDE];
     __shared__ long long srow[CHUNK];
     const int n_ids = __ldg(step + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -313,7 +314,7 @@ __device__ __forceinline__ void load_q_perm_dp4a(const float* __restrict__ qh, i
 
 __device__ __forceinline__ void score_chunk_x_dp4a(const uint2 (&q_i8)[G], const float (&q_sc)[G],
                                                    const int8_t (*sk)[HD], const float (*sks)[NSC],
-                                                   const long long* srow, float (*sp)[CHUNK],
+                                                   const long long* srow, float (*sp)[SP_STRIDE],
                                                    int n_here, float scale, int warp, int lane) {
     const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
     const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
@@ -399,7 +400,7 @@ ps_score_x_dp4a_kernel(const float* __restrict__ q, QsaAttnPools p,
     float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
     __shared__ __align__(16) int8_t sk[CHUNK][HD];
     __shared__ __align__(16) float sks[CHUNK][NSC];
-    __shared__ float sp[G][CHUNK];
+    __shared__ float sp[G][SP_STRIDE];
     __shared__ long long srow[CHUNK];
     const int n_ids = __ldg(step + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;

@@ -111,7 +111,7 @@ __global__ void __launch_bounds__(THREADS, STRATA_GR_DOWN_MIN_BLKS(T)) gr_down_q
                     gwk[kk] = 0.0f;
                     if (a.apply) {
                         bb[kk] = __ldg(reinterpret_cast<const float4*>(a.bo_prev + (col - c * N)));
-                        gwk[kk] = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                        gwk[kk] = 2.0f * sigmoidf_(__ldg(a.inj_prev + c) / (float) HC);
                     }
                 }
             }
@@ -419,7 +419,7 @@ gr_down_q8_sm61_dp4a_kernel(GrMulti m, float* __restrict__ part, float* __restri
             float4 r = __ldg(reinterpret_cast<const float4*>(a.R + col));
             if (a.apply) {
                 const float4 bb = __ldg(reinterpret_cast<const float4*>(a.bo_prev + (col - c * N)));
-                const float gwk = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                const float gwk = 2.0f * sigmoidf_(__ldg(a.inj_prev + c) / (float) HC);
                 r.x = fmaf(bb.x, gwk, r.x); r.y = fmaf(bb.y, gwk, r.y);
                 r.z = fmaf(bb.z, gwk, r.z); r.w = fmaf(bb.w, gwk, r.w);
             }

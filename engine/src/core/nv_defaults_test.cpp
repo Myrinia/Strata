@@ -158,6 +158,22 @@ int main() {
         CHECK(nv_default_env(7, 0, false).size() == 21);
         unset("STRATA_SM70_PERF");
     }
+    // sm_61: GDN pipe + dead-PCIe-wait skip are table defaults; STRATA_SM61_TURBO=1 adds the proven turbo set (env still wins).
+    {
+        unset("STRATA_SM61_PERF"); unset("STRATA_SM61_TURBO");
+        const auto base = nv_default_env(6, 1, false);
+        CHECK(find(base, "STRATA_GDN_PIPE") != nullptr && *find(base, "STRATA_GDN_PIPE") == "1");
+        CHECK(find(base, "STRATA_SKIP_DEAD_PCIE_WAIT") != nullptr && *find(base, "STRATA_SKIP_DEAD_PCIE_WAIT") == "1");
+        CHECK(find(base, "STRATA_MMQ_SWPIPE") == nullptr && find(base, "STRATA_SELECT_SIMT") == nullptr);   // unchanged without the switch
+        put("STRATA_SM61_TURBO", "1");
+        const auto turbo = nv_default_env(6, 1, false);
+        for (const char* k : {"STRATA_DENSE_MMQ", "STRATA_HC_PREFILL_Q8_MMQ", "STRATA_MMQ_SWPIPE", "STRATA_KQ_KQUANT_DP4A", "STRATA_I8_Q4K_DOWN",
+                              "STRATA_GR_DP4A_SM61", "STRATA_QSA_INT8_DP4A", "STRATA_GDN_PIPE", "STRATA_SKIP_DEAD_PCIE_WAIT"})
+            CHECK(find(turbo, k) != nullptr && *find(turbo, k) == "1");
+        CHECK(find(turbo, "STRATA_SELECT_SIMT") != nullptr && *find(turbo, "STRATA_SELECT_SIMT") == "4");
+        CHECK(find(nv_default_env(8, 6, false), "STRATA_MMQ_SWPIPE") == nullptr);                             // sm_61 only
+        unset("STRATA_SM61_TURBO");
+    }
     // #6747: every architecture's default table against the window limits of the build.  STRATA_GDN_SPLIT=1 (the sm_70 table) holds
     // kVerifyMaxT rows and has no batched commit; the 8-row build's default lookup window is 12.  The pair ended the V100 engine on the first
     // request ("gdn_step_norm_multi: invalid arguments").  For every raw compute capability, card size, STRATA_DEFAULTS and build width,

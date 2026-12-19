@@ -1063,18 +1063,27 @@ struct Simt4Scratch {
             q_cap = q_rows;
         }
         if (k_rows > k_cap) {
+            // Geometric growth (x1.5, floor 2048, 1024-row granules): no free/malloc/sync on every new KV block.
+            constexpr int64_t kGran = 1024, kMaxRows = int64_t(1) << 26;
+            if (k_rows > kMaxRows) return false;
+            int64_t want = k_cap + k_cap / 2 > 2048 ? k_cap + k_cap / 2 : 2048;
+            if (want < k_rows) want = k_rows;
+            want = ((want + kGran - 1) / kGran) * kGran;
+            if (want > kMaxRows) want = k_rows;
             if (k_q || k_s) (void) cudaStreamSynchronize(st);
             if (k_q) { cudaFree(k_q); k_q = nullptr; }
             if (k_s) { cudaFree(k_s); k_s = nullptr; }
             k_cap = 0;
-            if (cudaMalloc(&k_q, (size_t) k_rows * IDX_DIM) != cudaSuccess ||
-                cudaMalloc(&k_s, (size_t) k_rows * 4 * sizeof(float)) != cudaSuccess) {
+            for (;;) {
+                if (cudaMalloc(&k_q, (size_t) want * IDX_DIM) == cudaSuccess &&
+                    cudaMalloc(&k_s, (size_t) want * 4 * sizeof(float)) == cudaSuccess) break;
                 cudaGetLastError();
                 if (k_q) { cudaFree(k_q); k_q = nullptr; }
                 if (k_s) { cudaFree(k_s); k_s = nullptr; }
-                return false;
+                if (want == k_rows) return false;
+                want = k_rows;   // over-provisioning did not fit: fall back to the exact size
             }
-            k_cap = k_rows;
+            k_cap = want;
         }
         return true;
     }
