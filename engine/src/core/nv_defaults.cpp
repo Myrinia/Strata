@@ -198,7 +198,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_ATTN_DAILY", "1"},
             {"STRATA_Q80_ROWS1", "1"},
             {"STRATA_EXP_MODE", "8"},
-            {"STRATA_ADAPT_OVERLAP", "1"},
             {"STRATA_TSUM", "1"},
             {"STRATA_SMALL_UNR", "3"},
             {"STRATA_GR_NORM_FAST", "1"},
@@ -222,7 +221,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                 {"STRATA_DENSE_MMQ", "1"}, {"STRATA_HC_PREFILL_Q8_MMQ", "1"}, {"STRATA_MMQ_SWPIPE", "1"},
                 {"STRATA_KQ_KQUANT_DP4A", "1"}, {"STRATA_I8_Q4K_DOWN", "1"}, {"STRATA_GR_DP4A_SM61", "1"},
                 {"STRATA_QSA_INT8_DP4A", "1"}, {"STRATA_SELECT_SIMT", "4"}, {"STRATA_GDN_PIPE", "1"},
-                {"STRATA_SKIP_DEAD_PCIE_WAIT", "1"},
+                {"STRATA_SKIP_DEAD_PCIE_WAIT", "1"}, {"STRATA_CVEC_VEC4", "1"}, {"STRATA_QSA_DECODE_DP4A", "1"},
             };
             for (const auto& kv : turbo) {
                 bool have = false;

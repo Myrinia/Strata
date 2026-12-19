@@ -164,11 +164,14 @@ int main() {
         const auto base = nv_default_env(6, 1, false);
         CHECK(find(base, "STRATA_GDN_PIPE") != nullptr && *find(base, "STRATA_GDN_PIPE") == "1");
         CHECK(find(base, "STRATA_SKIP_DEAD_PCIE_WAIT") != nullptr && *find(base, "STRATA_SKIP_DEAD_PCIE_WAIT") == "1");
+        CHECK(find(base, "STRATA_ADAPT_OVERLAP") == nullptr);   // would block set_no_pcie_share(true); ignored with ADAPT_NOWAIT anyway
+        CHECK(find(base, "STRATA_CVEC_VEC4") == nullptr && find(base, "STRATA_QSA_DECODE_DP4A") == nullptr);   // turbo only
         CHECK(find(base, "STRATA_MMQ_SWPIPE") == nullptr && find(base, "STRATA_SELECT_SIMT") == nullptr);   // unchanged without the switch
         put("STRATA_SM61_TURBO", "1");
         const auto turbo = nv_default_env(6, 1, false);
         for (const char* k : {"STRATA_DENSE_MMQ", "STRATA_HC_PREFILL_Q8_MMQ", "STRATA_MMQ_SWPIPE", "STRATA_KQ_KQUANT_DP4A", "STRATA_I8_Q4K_DOWN",
-                              "STRATA_GR_DP4A_SM61", "STRATA_QSA_INT8_DP4A", "STRATA_GDN_PIPE", "STRATA_SKIP_DEAD_PCIE_WAIT"})
+                              "STRATA_GR_DP4A_SM61", "STRATA_QSA_INT8_DP4A", "STRATA_GDN_PIPE", "STRATA_SKIP_DEAD_PCIE_WAIT",
+                              "STRATA_CVEC_VEC4", "STRATA_QSA_DECODE_DP4A"})
             CHECK(find(turbo, k) != nullptr && *find(turbo, k) == "1");
         CHECK(find(turbo, "STRATA_SELECT_SIMT") != nullptr && *find(turbo, "STRATA_SELECT_SIMT") == "4");
         CHECK(find(nv_default_env(8, 6, false), "STRATA_MMQ_SWPIPE") == nullptr);                             // sm_61 only
