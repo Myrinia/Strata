@@ -5,6 +5,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -126,11 +127,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 }
 
 void session_release(SessionState& s) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::qsa_select_release_idx_cache(s.qsa_states[j].idx_pooled);   // before the pool's device memory goes
+#endif
         if (s.qsa_states[j].owns_rope) {
             strata::kernels::rope_table_release(s.qsa_states[j].cos_tab);
             s.qsa_states[j].owns_rope = false;
         }
+    }
 }
 
 #if defined(STRATA_GPU_METAL)

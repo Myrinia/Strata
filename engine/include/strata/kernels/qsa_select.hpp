@@ -330,6 +330,16 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 /// On AMD it is the gfx12 (RDNA4) WMMA kernel (a three-way bf16 split, six products); false on any other AMD target.
 /// On CUDA below sm_80 (no TF32 tensor cores) it is an FP32 tiled kernel, also not bitwise, and only with STRATA_SELECT_SIMT=1 (otherwise false).
+/// SPEC 6.1: drop the incremental INT8 key index of `pooled` (nullptr: all pools) - call when the pool's blocks may have
+/// been rewritten below the previous reach (first chunk of every prefill call, KV clear, rollback).  The first call
+/// also arms index reuse for STRATA_SELECT_SIMT=4; STRATA_SELECT_SIMT4_INCR=0 disables reuse, _INCR_MB caps its VRAM.
+/// `first_block`: the first pool block that may have been rewritten; cached rows below (first_block - 1) stay valid
+/// (0: everything is dropped).
+void qsa_select_invalidate_idx_cache(const float* pooled = nullptr, int64_t first_block = 0);
+
+/// Free the cached INT8 index of `pooled` (call before its device memory is freed or reused); nullptr: no-op.
+void qsa_select_release_idx_cache(const float* pooled);
+
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
