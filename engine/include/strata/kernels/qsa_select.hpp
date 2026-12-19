@@ -18,10 +18,268 @@
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_two_pass.hpp"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 namespace strata::kernels {
+
+/// Prompt block-scorer variant resolved for a device and its environment (qsa_block_scores_tc).  kWarp means no
+/// prompt scorer variant is enabled/supported here (the call returns false and the caller keeps the warp path).
+enum class QsaScorerVariant : uint8_t {
+    kWarp = 0,
+    kSimt1,        ///< block_scores_simt_kernel (32x64x32x4; gfx103x: 32x128x16x8)
+    kSimt2,        ///< block_scores_simt2_kernel<32, 128>
+    kSimt2Tile64,  ///< block_scores_simt2_kernel<64, 64> (STRATA_SIMT2_TILE=2)
+    kSimt3Hfma2,   ///< block_scores_simt2_hfma2_kernel (Pascal GP100)
+    kSimt4Dp4a,    ///< block_scores_simt4_dp4a_kernel (Pascal GP102 sm_61+, per-32-dim INT8 DP4A)
+    kTc,           ///< block_scores_tc_kernel (3xTF32, sm_80+)
+    kWmma,         ///< block_scores_wmma_kernel (HIP gfx12 / gfx11 WMMA series)
+};
+
+/// Top-k family forced by the environment; kAuto follows the per-call geometry rules.
+enum class QsaTopkFamily : uint8_t { kAuto = 0, kRef, kSplit, kSample, kCluster, kMulti };
+
+/// Resolved top-k gates and thresholds.  All fields are pure functions of QsaSelectDevice/QsaSelectEnv.
+struct QsaTopkPlan {
+    QsaTopkFamily family = QsaTopkFamily::kAuto;  ///< kRef when STRATA_TOPK_OLD is present
+    bool old = false;               ///< STRATA_TOPK_OLD present (any value)
+    bool cluster = false;           ///< STRATA_QSA_CLUSTER unset or non-zero
+    bool split = false;             ///< STRATA_TOPK_SPLIT / Turing split kernels
+    bool sample = false;            ///< STRATA_TOPK_SAMPLE / Turing one-read sample
+    bool capacity_guard = false;    ///< STRATA_TOPK_CAPACITY_GUARD present
+    bool active_any = false;        ///< STRATA_TOPK_ACTIVE_ANY starts with '1'
+    bool active_turing = false;     ///< sm_75 prop or Volta/P100 default
+    bool turing_wide = true;        ///< STRATA_TOPK_STREAM unset or not starting with '0'
+    int multi_mode = 0;             ///< STRATA_TOPK_MULTI: 0 off, 1 on any card, 2 cc 6.x default
+    int multi_n = 0;                ///< STRATA_TOPK_MULTI_N (> 0: fixed CTAs per query)
+    int64_t reg_min_blocks = 7168;  ///< HIP STRATA_TOPK_REG_MIN_BLOCKS (default 7168)
+    int64_t split_min_blocks = 16384;
+    int64_t wide_min_blocks = 4608;
+    int64_t band_min_blocks = 22528;
+    int64_t sample_min_blocks = 28672;
+};
+
+/// Raw environment strings gathered once by the adapter; resolve() parses them without touching getenv.
+struct QsaSelectEnv {
+    const char* scores_multi = nullptr;
+    const char* qsa_early_exit = nullptr;
+    const char* qsa_rows = nullptr;
+    const char* sm70_perf = nullptr;
+    const char* defaults = nullptr;
+    const char* scores_thread = nullptr;
+    const char* scores_halve = nullptr;
+    const char* scores_thread_trace = nullptr;
+    const char* qsa_warp = nullptr;
+    const char* select_simt = nullptr;
+    const char* simt2_tile = nullptr;
+    const char* select_alt_min_tokens = nullptr;
+    const char* select_wmma = nullptr;
+    const char* topk_old = nullptr;
+    const char* qsa_cluster = nullptr;
+    const char* topk_split = nullptr;
+    const char* topk_capacity_guard = nullptr;
+    const char* topk_active_any = nullptr;
+    const char* topk_stream = nullptr;
+    const char* topk_sample = nullptr;
+    const char* topk_reg_min_blocks = nullptr;
+    const char* scores_dx = nullptr;
+    const char* scores_dx_hfma2 = nullptr;
+    const char* topk_multi = nullptr;
+    const char* topk_multi_n = nullptr;
+    const char* select_two_pass = nullptr;
+    const char* select_two_pass_check = nullptr;
+    const char* select_two_pass_min = nullptr;
+    const char* sm75_perf = nullptr;
+    const char* emulate_cc = nullptr;
+    const char* amd_community = nullptr;
+};
+
+/// Device properties relevant to the plan (no CUDA types); adapter fills once per device.
+struct QsaSelectDevice {
+    int major = 0;
+    int minor = 0;
+    int sms = 0;
+    bool valid = true;        ///< cudaGetDevice + properties succeeded
+    bool hip = false;         ///< HIP build/device
+    bool hip_rdna3 = false;   ///< gfx1100-1102 (scores_thread_arch == 1)
+    bool hip_gfx12 = false;   ///< gfx1200/1201 (scores_thread_arch == 2)
+    bool hip_wmma = false;    ///< gfx12 or gfx11 WMMA series (sel_gfx12_device)
+    bool hip_gfx103 = false;  ///< gfx103x prefix (sel_gfx103_device)
+    bool volta_forever = false;  ///< strata::volta_forever_active()
+};
+
+/// Resolved host selection plan for one device; carries no CUDA calls and is unit-testable from inputs alone.
+struct QsaSelectPlan {
+    int cc = 0;             ///< effective compute capability (STRATA_EMULATE_CC / remap applied)
+    int cc_major = 0;       ///< effective major (strata::cc_major_of)
+    bool valid = true;
+    bool hip = false;
+    bool sm75_series = false;
+    bool sm75_default = false;  ///< is_sm75 && sm75_series
+    bool sm70_perf = false;     ///< STRATA_SM70_PERF / STRATA_DEFAULTS
+    bool sm70_default = false;  ///< cc == 70 && sm70_perf
+    bool warp_forced = false;   ///< STRATA_QSA_WARP=1|select
+
+    bool scores_multi = false;
+    bool scores_early_exit = false;
+    bool rows_env = false;
+    bool scores_thread_trace = false;
+
+    QsaScorerVariant prompt_scorer = QsaScorerVariant::kWarp;  ///< qsa_block_scores_tc
+    int simt_mode = 0;          ///< resolved STRATA_SELECT_SIMT (HIP default included)
+    bool simt2_tile_64 = false; ///< STRATA_SIMT2_TILE=2
+    bool simt_rdna2_tiles = false;  ///< gfx103x 32x128x16x8 SIMT tiling
+    int64_t alt_min_tokens = 0;     ///< STRATA_SELECT_ALT_MIN_TOKENS / gfx12 simt2 default
+    bool scores_thread = false;     ///< thread-per-head scorer enabled
+    bool scores_halve = false;      ///< halve reduction scorer enabled
+    bool dx_on = false;             ///< STRATA_SCORES_DX path enabled
+    bool dx_hfma2 = false;          ///< STRATA_SCORES_DX_HFMA2 / GP100 default
+    int dx_sms = 0;                 ///< multiprocessors for the dx grid
+
+    QsaTopkPlan topk;
+
+    bool two_pass_requested = false;  ///< STRATA_SELECT_TWO_PASS=1
+    bool two_pass_check = false;      ///< STRATA_SELECT_TWO_PASS_CHECK=1
+    bool two_pass_device_ok = false;  ///< sm_80+ and not STRATA_QSA_WARP
+    int64_t two_pass_min_blocks = two_pass::kMinBlocksDefault;
+};
+
+/// Pure resolver: defaults, env precedence and per-architecture thresholds are all functions of these inputs.
+inline QsaSelectPlan resolve(const QsaSelectDevice& dev, const QsaSelectEnv& env) {
+    QsaSelectPlan p;
+    auto atoi_def = [](const char* v, int d) { return v ? std::atoi(v) : d; };
+    auto flag01 = [](const char* v) { return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; };
+    auto on_default = [](const char* v) { return v == nullptr || std::atoi(v) != 0; };
+    auto exact1 = [](const char* v) { return v != nullptr && v[0] == '1' && v[1] == '\0'; };
+    auto nonzero_text = [](const char* v) { return v != nullptr && v[0] != '\0'; };
+    auto first_is = [](const char* v, char c) { return v != nullptr && v[0] == c; };
+
+    const int emulated = [&] {
+        const int v = env.emulate_cc ? std::atoi(env.emulate_cc) : 0;
+        return v >= 75 && v < 120 ? v : 0;
+    }();
+    p.cc = emulated ? emulated : (dev.volta_forever && dev.major == 7 && dev.minor == 5 ? 70 : 10 * dev.major + dev.minor);
+    p.cc_major = emulated ? emulated / 10 : dev.major;
+    p.valid = dev.valid;
+    p.hip = dev.hip;
+    p.sm75_series = env.sm75_perf == nullptr || std::atoi(env.sm75_perf) != 0;
+    p.sm75_default = p.cc == 75 && p.sm75_series;
+    p.sm70_perf = (env.sm70_perf == nullptr || env.sm70_perf[0] != '0') &&
+                  !(env.defaults != nullptr && std::strcmp(env.defaults, "026") == 0);
+    p.sm70_default = p.cc == 70 && p.sm70_perf;
+    p.warp_forced = env.qsa_warp != nullptr &&
+                    (std::strcmp(env.qsa_warp, "1") == 0 || std::strcmp(env.qsa_warp, "select") == 0);
+
+    p.scores_multi = on_default(env.scores_multi);
+    p.scores_early_exit = on_default(env.qsa_early_exit);
+    p.rows_env = exact1(env.qsa_rows);
+
+    const int thread_env_hip = env.scores_thread == nullptr ? -1 : (std::atoi(env.scores_thread) == 1 ? 1 : 0);
+    p.scores_thread_trace = thread_env_hip == -1 || env.scores_thread_trace != nullptr;
+
+    if (dev.hip) {
+        const int simt_env = env.select_simt == nullptr
+                                 ? -1
+                                 : (env.select_simt[0] == '1' ? 1 : env.select_simt[0] == '2' ? 2 : 0);
+        const char* tun = env.amd_community;
+        const bool community = tun == nullptr || tun[0] == '\0' ||
+                               !(std::strcmp(tun, "0") == 0 || std::strcmp(tun, "off") == 0 ||
+                                 std::strcmp(tun, "false") == 0 || std::strcmp(tun, "no") == 0);
+        const int simt_v = simt_env >= 0 ? simt_env : (community && dev.hip_gfx103 ? 2 : 0);
+        const bool wmma_on = env.select_wmma != nullptr && env.select_wmma[0] != '\0' && env.select_wmma[0] != '0';
+        const int64_t alt_min_env =
+            nonzero_text(env.select_alt_min_tokens) ? (int64_t) std::atoll(env.select_alt_min_tokens) : (int64_t) -1;
+        const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (simt_env < 0 && simt_v == 2 ? 28672 : 0);
+        p.simt_mode = simt_v;
+        p.simt_rdna2_tiles = dev.hip_gfx103;
+        p.alt_min_tokens = (simt_v != 0 || wmma_on) ? min_tok : 0;
+        if (!dev.valid)
+            p.prompt_scorer = QsaScorerVariant::kWarp;
+        else if (simt_v != 0 && !(wmma_on && dev.hip_wmma))
+            p.prompt_scorer = simt_v == 2 ? QsaScorerVariant::kSimt2 : QsaScorerVariant::kSimt1;
+        else if (wmma_on && dev.hip_wmma)
+            p.prompt_scorer = QsaScorerVariant::kWmma;
+        else
+            p.prompt_scorer = QsaScorerVariant::kWarp;
+        const int arch = dev.hip_gfx12 ? 2 : dev.hip_rdna3 ? 1 : 0;
+        p.scores_thread = dev.valid && thread_env_hip != 0 &&
+                          (arch == 2 || (thread_env_hip == 1 && arch == 1));
+    } else {
+        const int simt = env.select_simt == nullptr
+                             ? 0
+                             : (env.select_simt[0] == '1' ? 1
+                                : env.select_simt[0] == '2' ? 2
+                                : env.select_simt[0] == '3' ? 3
+                                : env.select_simt[0] == '4' ? 4 : 0);
+        const bool tile64 = atoi_def(env.simt2_tile, 1) == 2;
+        p.simt_mode = simt;
+        p.simt2_tile_64 = tile64;
+        const int routed_major = p.warp_forced ? 7 : p.cc_major;
+        if (!dev.valid) {
+            p.prompt_scorer = QsaScorerVariant::kWarp;
+        } else if (routed_major < 8) {
+            if (simt == 1) {
+                p.prompt_scorer = QsaScorerVariant::kSimt1;
+            } else if (simt == 2 || simt == 3 || simt == 4) {
+                if (simt == 3 && routed_major == 6 && dev.minor == 0)
+                    p.prompt_scorer = QsaScorerVariant::kSimt3Hfma2;
+                else if (simt == 4 && (routed_major > 6 || (routed_major == 6 && dev.minor >= 1)))
+                    p.prompt_scorer = QsaScorerVariant::kSimt4Dp4a;
+                else
+                    p.prompt_scorer = tile64 ? QsaScorerVariant::kSimt2Tile64 : QsaScorerVariant::kSimt2;
+            } else {
+                p.prompt_scorer = QsaScorerVariant::kWarp;
+            }
+        } else {
+            p.prompt_scorer = QsaScorerVariant::kTc;
+        }
+        const int thread_env = flag01(env.scores_thread);
+        p.scores_thread = thread_env >= 0 ? thread_env != 0 : (dev.valid && (p.sm75_default || p.sm70_default));
+    }
+    const int halve_env = flag01(env.scores_halve);
+    p.scores_halve = halve_env >= 0 ? halve_env != 0 : (dev.valid && (p.sm75_default || p.sm70_default));
+
+    const char* dx_v = env.scores_dx;
+    const int dx_env = (dx_v != nullptr && dx_v[0] != '\0') ? std::atoi(dx_v) : -1;
+    const bool pascal = dev.valid && (p.cc_major == 6 || p.sm70_default);
+    p.dx_on = dev.valid && dx_env != 0 && dev.sms > 0 && (dx_env > 0 || pascal);
+    p.dx_sms = dev.sms;
+    const int hfma_raw = nonzero_text(env.scores_dx_hfma2)
+                             ? std::atoi(env.scores_dx_hfma2)
+                             : (dev.valid && dev.major == 6 && dev.minor == 0 ? 1 : 0);
+    p.dx_hfma2 = hfma_raw > 0;
+
+    QsaTopkPlan& t = p.topk;
+    t.old = env.topk_old != nullptr;
+    t.family = t.old ? QsaTopkFamily::kRef : QsaTopkFamily::kAuto;
+    t.cluster = on_default(env.qsa_cluster);
+    const int split_env = flag01(env.topk_split);
+    t.split = split_env != 0 && dev.valid && (split_env == 1 || p.sm75_default);
+    const int sample_env = flag01(env.topk_sample);
+    t.sample = sample_env >= 0 ? sample_env != 0 : (dev.valid && (p.sm75_default || p.sm70_default));
+    t.capacity_guard = env.topk_capacity_guard != nullptr;
+    t.active_any = first_is(env.topk_active_any, '1');
+    t.active_turing = dev.valid && ((dev.major == 7 && dev.minor == 5) || p.sm70_default);
+    t.turing_wide = env.topk_stream == nullptr || env.topk_stream[0] != '0';
+    t.reg_min_blocks = env.topk_reg_min_blocks != nullptr ? (int64_t) std::atoll(env.topk_reg_min_blocks) : (int64_t) 7168;
+    const int multi_env =
+        (env.topk_multi != nullptr && env.topk_multi[0] != '\0') ? std::atoi(env.topk_multi) : -1;
+    t.multi_mode = multi_env >= 0 ? (multi_env != 0 ? 1 : 0)
+                                  : (dev.valid && (p.cc_major == 6 || p.sm70_default) ? 2 : 0);
+    t.multi_n = atoi_def(env.topk_multi_n, 0);
+
+    p.two_pass_requested = exact1(env.select_two_pass);
+    p.two_pass_check = exact1(env.select_two_pass_check);
+    const int64_t min_blocks = env.select_two_pass_min
+                                   ? (int64_t) std::atoll(env.select_two_pass_min)
+                                   : two_pass::kMinBlocksDefault;
+    p.two_pass_min_blocks = min_blocks < 0 ? 0 : min_blocks;
+    p.two_pass_device_ok = dev.valid && (p.warp_forced ? 7 : p.cc_major) >= 8;
+    return p;
+}
 
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
 /// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).

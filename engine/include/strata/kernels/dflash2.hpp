@@ -12,14 +12,40 @@
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+constexpr int kDf2Kv = 8;              ///< legacy Flash-Next K/V heads (SYCL port still uses it); use Df2Geometry::n_kv
+constexpr int kDf2Gqa = 4;             ///< legacy Flash-Next query heads per K/V head (SYCL port); use Df2Geometry::gqa
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
 constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up to 33 chunks of 64 keys (part: kDf2PartChunks x 8 x 32 x 130 floats)
 constexpr int kDf2TopK = 16;
 constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
+
+static_assert(kDf2Hd == 128 && kDf2Rows == 8 && kDf2Chunk == 128, "dflash2 attention kernels assume 128-dim heads, 8 rows and 128-key chunks");
+static_assert(kDf2MaxChunks == (2047 + kDf2Rows + kDf2Chunk - 1) / kDf2Chunk, "dflash2 attention partials must cover 2047 context keys + one block");
+
+/// Validated per-model attention geometry: Q heads, K/V heads, query heads per K/V head.
+/// Flash-Next: 32 / 8 / 4.  Qwen4: 16 / 2 / 8.  Fixed kernel geometry (head dim, rows, chunk, partial width) is compile-time checked above.
+struct Df2Geometry {
+    static constexpr int kQPerGroup = 4;                             ///< query heads sharing a key tile / partial group
+    static constexpr int kPartWidth = kDf2Hd + 2;                    ///< partial row: m, l, then kDf2Hd accumulators
+    static constexpr int kQueriesPerGroup = kDf2Rows * kQPerGroup;   ///< 32 partial rows per query group
+    int n_heads = 32;
+    int n_kv = 8;
+    int gqa = 4;
+
+    constexpr Df2Geometry() = default;
+    constexpr Df2Geometry(int heads, int kv_heads, int heads_per_kv) : n_heads(heads), n_kv(kv_heads), gqa(heads_per_kv) {}
+    static constexpr Df2Geometry make(int heads, int kv_heads, int heads_per_kv) { return Df2Geometry(heads, kv_heads, heads_per_kv); }
+    static constexpr Df2Geometry flash_next() { return {32, 8, 4}; }
+    static constexpr Df2Geometry qwen4() { return {16, 2, 8}; }
+
+    constexpr int n_qgroups() const { return n_heads / kQPerGroup; }
+    constexpr bool valid() const {
+        return n_heads > 0 && n_kv > 0 && gqa >= kQPerGroup && n_heads % kQPerGroup == 0 && gqa % kQPerGroup == 0 &&
+               n_heads == n_kv * gqa;
+    }
+};
 
 /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
 /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
@@ -42,9 +68,10 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
 /// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
 /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+/// on the device.  Partials in `part` ([kDf2MaxChunks][n_heads / 4][32][130] floats) are combined and the 8 output rows (n_heads * 128 wide) written planar-quantized to xq / xd.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
+                   int n_kv = 8, int gqa = 4, int n_heads = 32);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):

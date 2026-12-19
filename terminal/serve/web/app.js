@@ -227,7 +227,7 @@ async function poll() {
     } else if (r.ok) {
       const m = await r.json();
       if (metricsHold && epoch <= metricsHold.after && !metricsAgree(m.live, metricsHold.state)) {
-        setTimeout(poll, 1000);
+        setTimeout(poll, 500);
         return;
       }
       if (metricsHold && (metricsAgree(m.live, metricsHold.state) || epoch > metricsHold.after)) metricsHold = null;
@@ -240,8 +240,8 @@ async function poll() {
   } catch (e) {
     if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
   }
-  if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
-  setTimeout(poll, 1000);
+  if (tab === "monitor" && ++mcpTick % 20 === 0) loadMcp();       // server states change rarely: every 10 s
+  setTimeout(poll, 500);
 }
 
 function setPill(state, text) {

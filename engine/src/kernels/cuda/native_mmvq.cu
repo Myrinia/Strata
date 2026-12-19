@@ -147,6 +147,13 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
+#if !defined(__HIPCC__)
+#include "q8_sm60.cuh"
+#if defined(STRATA_EXPERIMENTAL_SM60)
+#include "kq_dense_sm60.cuh"
+#endif
+#endif
+
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
@@ -2656,9 +2663,22 @@ int q8_inplace_min_out() {
     }();
     return v;
 }
-#if !defined(__HIPCC__)
-#include "q8_sm60.cuh"
+// STRATA_KQ_DENSE_SM60=1 (opt-in, written for Pascal GP100): Q6_K, Q5_K, Q4_K, IQ4_XS, IQ4_NL and Q8_0 dense matrices
+// and the head run kqdsm60::launch (kq_dense_sm60.cuh) with full-rate XMAD.  If a Q8_0 weight is already in
+// q8_packed_registry() (e.g. STRATA_Q8_INPLACE=1 or STRATA_Q8_SM60=1), defer to q8_packed_mmvq so both compose cleanly.
+bool kq_dense_sm60_on() {
+#if defined(__HIPCC__) || !defined(STRATA_EXPERIMENTAL_SM60)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_KQ_DENSE_SM60");
+        const bool yes = v && v[0] == '1' && v[1] == '\0';
+        if (yes) std::fprintf(stderr, "strata kq dense sm60: Q8_0/Q6_K/Q5_K/Q4_K/Q4_0/IQ4_XS/IQ4_NL decode GEMVs on Pascal XMAD kernel (STRATA_KQ_DENSE_SM60=1)\n");
+        return yes;
+    }();
+    return on;
 #endif
+}
 
 // ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
 //
@@ -3641,6 +3661,14 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (kq_dense_sm60_on() &&
+        kqdsm60::launch(2, weights, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
+                        static_cast<cudaStream_t>(stream))) {
+        launch_check();
+        return;
+    }
+#endif
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -3699,6 +3727,14 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (kq_dense_sm60_on() &&
+        kqdsm60::launch(8, weights, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
+                        static_cast<cudaStream_t>(stream))) {
+        launch_check();
+        return;
+    }
+#endif
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -3722,6 +3758,14 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (kq_dense_sm60_on() &&
+        kqdsm60::launch(20, weights, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
+                        static_cast<cudaStream_t>(stream))) {
+        launch_check();
+        return;
+    }
+#endif
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -3798,6 +3842,18 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         return;
     }
     strata::dispatch::kernel(strata::dispatch::kDense, 0, ggml_type, n_in, n_out, ncols);   // BW-MEASURE: the multi-column MMVQ kernels
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (kq_dense_sm60_on() && kqdsm60::takes_type(ggml_type)) {
+        const bool defer_packed = ggml_type == 8 && (q8_sm60_on() || q8_inplace_on()) &&
+                                  !q8_packed_registry().empty() && q8_packed_registry().count(weights) != 0;
+        if (!defer_packed &&
+            kqdsm60::launch(ggml_type, weights, static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
+                            static_cast<cudaStream_t>(stream))) {
+            launch_check();
+            return;
+        }
+    }
+#endif
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -4223,6 +4279,11 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         return false;
     }
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (g_tune_rows == 0 && kq_dense_sm60_on() && kqdsm60::takes_type(ggml_type)) {
+        return false;
+    }
+#endif
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }

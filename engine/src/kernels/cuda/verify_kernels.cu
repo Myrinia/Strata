@@ -79,11 +79,11 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
-                                       const int32_t* __restrict__ n_keep) {
+                                       const int32_t* __restrict__ n_keep, int n_max) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int n = *n_keep;
-    if (n <= 0) return;
+    if (n <= 0 || n > n_max) return;
     float seq[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
@@ -202,13 +202,12 @@ __global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* 
 
 // State-only commit kernel: each head's 128 independent state columns are split across 4 blocks of 32 columns
 // (48 * 4 = 192 blocks of 128 threads across all SMs, vs 48 blocks of 512 threads), with no sq/o/norm/z/y work.
-// DBG (STRATA_DBG_GDN=1, #937): a window count the launch never allowed (n_keep is read from device memory; n_max is the
-// rows the window holds) is reported and the commit skipped, where the fault would be a memory-aperture violation
+// Precondition (host): 0 < *n_keep <= n_max, n_max being the rows the window/group holds; a count outside it leaves
+// the state untouched, as the other commit kernels do.
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n);
 
-template <bool DBG>
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restrict__ state,
                                                                   const float* __restrict__ hbuf, int C,
                                                                   const float* __restrict__ gate,
@@ -216,12 +215,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restr
                                                                   int h_k, int h_v,
                                                                   const int32_t* __restrict__ n_keep, int n_max) {
     const int n = *n_keep;
-    if (n <= 0) return;
-    if (DBG && n > n_max) {
-        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0)
-            printf("strata DBG: gdn_step_commit: n_keep %d is past the window's %d rows: commit skipped (#937)\n", n, n_max);
-        return;
-    }
+    if (n <= 0 || n > n_max) return;
     gdn_step_commit_body(state, hbuf, C, gate, beta, h_k, h_v, n);
 }
 
@@ -231,9 +225,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
                                                                          const float* __restrict__ hbuf, long long h_stride,
                                                                          int C, const float* __restrict__ gate,
                                                                          const float* __restrict__ beta, long long gb_stride,
-                                                                         int h_k, int h_v, const int32_t* __restrict__ n_keep) {
+                                                                         int h_k, int h_v, const int32_t* __restrict__ n_keep, int n_max) {
     const int n = *n_keep;
-    if (n <= 0) return;
+    if (n <= 0 || n > n_max) return;
     const long long z = blockIdx.z;
     gdn_step_commit_body(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
                          h_v, n);
@@ -241,11 +235,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_kernel(float* 
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
 __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
-                                              long long qkv_stride, int C, const int32_t* __restrict__ n_keep) {
+                                              long long qkv_stride, int C, const int32_t* __restrict__ n_keep, int n_max) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int n = *n_keep;
-    if (n <= 0) return;
+    if (n <= 0 || n > n_max) return;
     float* hist = hist0 + (long long) blockIdx.y * hist_stride;
     const float* qkv = qkv0 + (long long) blockIdx.y * qkv_stride;
     float seq[3];
@@ -1125,7 +1119,7 @@ bool argmax_rows_wanted() {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
             return false;
-        if (major == 7) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta (measured on sm_70 only)
+        if (major == 7 || major == 6) {   // STRATA_ARGMAX_ROWS_SM70=1: opt-in on Volta/Pascal
             const char* e = std::getenv("STRATA_ARGMAX_ROWS_SM70");
             return e != nullptr && std::atoi(e) != 0;
         }
@@ -1222,9 +1216,9 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
     check("gdn_conv_ab_multi");
 }
 
-void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream) {
+void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, int n_max, void* stream) {
     gdn_conv_commit_kernel<<<(unsigned) ((channels + 255) / 256), 256, 0, (cudaStream_t) stream>>>(history, qkv,
-                                                                                                 channels, n_keep);
+                                                                                                 channels, n_keep, n_max);
     check("gdn_conv_commit");
 }
 
@@ -1244,10 +1238,10 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         return false;
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
-        state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+        state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep, n_max);
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
-        n_keep);
+        n_keep, n_max);
     check("gdn_commit_layers");
     return true;
 }
@@ -1355,10 +1349,7 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         return !e || e[0] != '0';
     }();
     if (commit_split && n_keep != nullptr && t_out_begin >= n_tok) {
-        static const bool dbg = [] { const char* e = std::getenv("STRATA_DBG_GDN"); return e && e[0] == '1'; }();
-        if (dbg) gdn_step_commit_kernel<true><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
-        else gdn_step_commit_kernel<false><<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
+        gdn_step_commit_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, h_k, h_v, n_keep, n_tok);
         check("gdn_step_commit");
         return;
@@ -1406,6 +1397,20 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
         if ((++iter & 255u) == 0u && strata_now_ns() - t0 > kWddmTdrEscapeNs) break;
     }
 #else
+    while (*flag < value) strata_spin_pause();
+#endif
+    __threadfence_system();
+}
+
+// sm_61 clock64() spin-backoff wait (no __nanosleep on Pascal; curbs PCIe snoop storms during host wait).
+__global__ void wait_flag_ge_backoff_kernel(const volatile uint32_t* flag, uint32_t value, long long backoff_cycles) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    while (*flag < value) {
+        const long long until = clock64() + backoff_cycles;
+        while (clock64() < until) { /* Pascal sm_61 polling backoff */ }
+    }
+#else
+    (void) backoff_cycles;
     while (*flag < value) strata_spin_pause();
 #endif
     __threadfence_system();
@@ -1932,15 +1937,63 @@ __global__ void wait_copy_i32_kernel(const volatile uint32_t* flag, uint32_t val
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
+__global__ void wait_copy_i32_backoff_kernel(const volatile uint32_t* flag, uint32_t value, long long backoff_cycles,
+                                               int32_t* __restrict__ dst, const int32_t* __restrict__ src, int n) {
+    if (threadIdx.x == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        while (*flag < value) {
+            const long long until = clock64() + backoff_cycles;
+            while (clock64() < until) { /* Pascal sm_61 polling backoff */ }
+        }
+#else
+        (void) backoff_cycles;
+        while (*flag < value) strata_spin_pause();
+#endif
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+long long wait_backoff_sm61_cycles() {
+#if defined(__HIPCC__)
+    return 0;
+#else
+    static const long long cycles = []() -> long long {
+        const char* v = std::getenv("STRATA_WAIT_BACKOFF_SM61");
+        if (v == nullptr) return 0;
+        const int parsed = std::atoi(v);
+        if (parsed <= 0) return 0;
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+            maj != 6 || mnr != 1)
+            return 0;
+        const long long cyc = (parsed == 1) ? 384ll : (parsed < 64 ? 64ll : (parsed > 4096 ? 4096ll : (long long) parsed));
+        std::fprintf(stderr, "strata verify: sm_61 clock64() wait backoff active (%lld cycles, STRATA_WAIT_BACKOFF_SM61=%s)\n", cyc, v);
+        return cyc;
+    }();
+    return cycles;
+#endif
+}
 }  // namespace
 void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* dst, const int32_t* src, int64_t n,
                                void* stream) {
-    wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
+    const long long cyc = wait_backoff_sm61_cycles();
+    if (cyc > 0)
+        wait_copy_i32_backoff_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, cyc, dst, src, (int) n);
+    else
+        wait_copy_i32_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(flag, value, dst, src, (int) n);
     check("wait_copy_i32_from_mapped");
 }
 
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+    const long long cyc = wait_backoff_sm61_cycles();
+    if (cyc > 0)
+        wait_flag_ge_backoff_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, cyc);
+    else
+        wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
     check("wait_flag_ge");
 }
 

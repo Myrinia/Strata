@@ -1,0 +1,453 @@
+{
+ "schema": 1,
+ "tool": "tools/strata_bench.py",
+ "date": "2026-12-04",
+ "params": {
+  "runs": 2,
+  "think": false,
+  "clients": 0,
+  "long": false,
+  "started_server": false,
+  "command": "python tools/strata_bench.py --runs 2"
+ },
+ "elapsed_s": 174.69418382644653,
+ "machine": {
+  "gpu": [
+   "NVIDIA GeForce GTX 1080 Ti"
+  ],
+  "gpu_vram_mib": 11264,
+  "gpu_driver": "580.178.04",
+  "gpu_detail": [
+   {
+    "power_limit_w": "300.00",
+    "power_draw_w": "90.35",
+    "pcie": "gen3 x16",
+    "pstate": "P0",
+    "temp_c": "51"
+   }
+  ],
+  "cuda": "13.0",
+  "engine_build": null,
+  "cpu": "Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz",
+  "cpu_cores": 8,
+  "storage": "sda     WDC WD5000LPCX-24C6HT0 sata; zram0; nvme0n1 GIGABYTE G440E1TB      nvme",
+  "cpu_threads": 16,
+  "ram_gib": 31.3,
+  "os": "Linux 6.12.118+deb13-amd64",
+  "python": "3.13.5",
+  "strata_version": "0.1.73",
+  "strata_commit": null,
+  "engine_version": "0.1.73",
+  "model": "qwen4-35b-a3b-ud-q4_k_xl",
+  "quant": null,
+  "context": 262144,
+  "parallel_slots": null,
+  "config": {},
+  "launch": null,
+  "engine_info": {
+   "model": "qwen4-35b-a3b-ud-q4_k_xl",
+   "max_context": 262144,
+   "images": true,
+   "gen": 3,
+   "version": "0.1.73",
+   "logit_bias": 1,
+   "context": 262144,
+   "kv": "int8",
+   "kv_resident": 20480,
+   "expert_slots": 2905,
+   "experts": 10240,
+   "expert_cache_mib": 5755,
+   "expert_slots_primary": 2905,
+   "expert_cache_primary_mib": 5755,
+   "spec": 8,
+   "mtp_max": 6,
+   "lookup": 3,
+   "vram_free_mib": 688,
+   "cvec": 0,
+   "arena_mib": 20400,
+   "pool_workers": 7,
+   "pcie_frac": "0.00",
+   "spec_min_p": "0.00",
+   "conversation_cache_mib": 4096,
+   "conversation_cache_slots": 2,
+   "conversation_cache_min_free_mib": 2560,
+   "conversation_cache_min_tokens": 1024,
+   "tail_role_token": -1,
+   "vram_elastic": 0,
+   "prefill_cap": 8192,
+   "prefill_stages": 1,
+   "stream_all_min": 1024,
+   "prefill_pipe": 0,
+   "engine": "0.1.73",
+   "drafting": "off",
+   "drafting_note": ""
+  },
+  "vram_after": {
+   "elastic": false
+  }
+ },
+ "results": {
+  "chat": {
+   "requests": [
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.516,
+     "total_s": 2.205,
+     "prompt_tokens": 62,
+     "reused_tokens": 0,
+     "read_tokens": 62,
+     "generated_tokens": 100,
+     "prompt_tps": 125.7,
+     "prompt_tps_source": "engine",
+     "decode_tps": 58.6,
+     "decode_tps_source": "engine",
+     "prompt_ms": 493.4,
+     "decode_ms": 1707.8,
+     "drafts_offered": 9,
+     "drafts_accepted": 6,
+     "run": 0,
+     "prompt": 0
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.5,
+     "total_s": 2.246,
+     "prompt_tokens": 54,
+     "reused_tokens": 0,
+     "read_tokens": 54,
+     "generated_tokens": 100,
+     "prompt_tps": 113.3,
+     "prompt_tps_source": "engine",
+     "decode_tps": 56.6,
+     "decode_tps_source": "engine",
+     "prompt_ms": 476.6,
+     "decode_ms": 1766.1,
+     "drafts_offered": 1,
+     "drafts_accepted": 1,
+     "run": 0,
+     "prompt": 1
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.511,
+     "total_s": 2.274,
+     "prompt_tokens": 57,
+     "reused_tokens": 0,
+     "read_tokens": 57,
+     "generated_tokens": 100,
+     "prompt_tps": 116.7,
+     "prompt_tps_source": "engine",
+     "decode_tps": 56.1,
+     "decode_tps_source": "engine",
+     "prompt_ms": 488.3,
+     "decode_ms": 1782.6,
+     "drafts_offered": 1,
+     "drafts_accepted": 0,
+     "run": 0,
+     "prompt": 2
+    },
+    {
+     "ok": false,
+     "err": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: verify: layer 32 never rang (an illegal memory access was encountered); the next request restarts it'}",
+     "ttft_s": 0.574,
+     "total_s": 2.104,
+     "prompt_tokens": null,
+     "reused_tokens": null,
+     "read_tokens": null,
+     "generated_tokens": 72,
+     "prompt_tps": null,
+     "prompt_tps_source": null,
+     "decode_tps": 46.4,
+     "decode_tps_source": "client",
+     "prompt_ms": null,
+     "decode_ms": null,
+     "drafts_offered": null,
+     "drafts_accepted": null,
+     "run": 1,
+     "prompt": 0
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 57.248,
+     "total_s": 59.306,
+     "prompt_tokens": 54,
+     "reused_tokens": 0,
+     "read_tokens": 54,
+     "generated_tokens": 100,
+     "prompt_tps": 95.3,
+     "prompt_tps_source": "engine",
+     "decode_tps": 48.2,
+     "decode_tps_source": "engine",
+     "prompt_ms": 566.8,
+     "decode_ms": 2076.4,
+     "drafts_offered": 2,
+     "drafts_accepted": 1,
+     "run": 1,
+     "prompt": 1
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.511,
+     "total_s": 2.379,
+     "prompt_tokens": 57,
+     "reused_tokens": 0,
+     "read_tokens": 57,
+     "generated_tokens": 100,
+     "prompt_tps": 119.2,
+     "prompt_tps_source": "engine",
+     "decode_tps": 53.0,
+     "decode_tps_source": "engine",
+     "prompt_ms": 478.1,
+     "decode_ms": 1887.3,
+     "drafts_offered": 0,
+     "drafts_accepted": 0,
+     "run": 1,
+     "prompt": 2
+    }
+   ],
+   "decode_tps": {
+    "median": 56.1,
+    "min": 48.2,
+    "max": 58.6,
+    "n": 5
+   },
+   "ttft_s": {
+    "median": 0.511,
+    "min": 0.5,
+    "max": 57.248,
+    "n": 5
+   },
+   "generated_tokens": {
+    "median": 100,
+    "min": 100,
+    "max": 100,
+    "n": 5
+   },
+   "prompt_tokens": {
+    "median": 57,
+    "min": 54,
+    "max": 62,
+    "n": 5
+   }
+  },
+  "prompts": {
+   "4K": {
+    "target_tokens": 4096,
+    "requests": [
+     {
+      "ok": true,
+      "err": null,
+      "ttft_s": 4.802,
+      "total_s": 5.228,
+      "prompt_tokens": 4020,
+      "reused_tokens": 0,
+      "read_tokens": 4020,
+      "generated_tokens": 24,
+      "prompt_tps": 842.1,
+      "prompt_tps_source": "engine",
+      "decode_tps": 53.8,
+      "decode_tps_source": "engine",
+      "prompt_ms": 4773.5,
+      "decode_ms": 446.1,
+      "drafts_offered": 0,
+      "drafts_accepted": 0,
+      "run": 0
+     },
+     {
+      "ok": true,
+      "err": null,
+      "ttft_s": 4.72,
+      "total_s": 5.123,
+      "prompt_tokens": 4020,
+      "reused_tokens": 0,
+      "read_tokens": 4020,
+      "generated_tokens": 24,
+      "prompt_tps": 855.9,
+      "prompt_tps_source": "engine",
+      "decode_tps": 57.1,
+      "decode_tps_source": "engine",
+      "prompt_ms": 4696.6,
+      "decode_ms": 420.4,
+      "drafts_offered": 0,
+      "drafts_accepted": 0,
+      "run": 1
+     }
+    ],
+    "prompt_tps": {
+     "median": 849.0,
+     "min": 842.1,
+     "max": 855.9,
+     "n": 2
+    },
+    "ttft_s": {
+     "median": 4.761,
+     "min": 4.72,
+     "max": 4.802,
+     "n": 2
+    },
+    "prompt_tokens": {
+     "median": 4020.0,
+     "min": 4020,
+     "max": 4020,
+     "n": 2
+    },
+    "reused_tokens": {
+     "median": 0.0,
+     "min": 0,
+     "max": 0,
+     "n": 2
+    }
+   },
+   "16K": {
+    "target_tokens": 16384,
+    "requests": [
+     {
+      "ok": false,
+      "err": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: prefill copy_i32: an illegal memory access was encountered; the next request restarts it'}",
+      "ttft_s": null,
+      "total_s": 15.663,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0
+     },
+     {
+      "ok": false,
+      "err": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: prefill copy_i32: an illegal memory access was encountered; the next request restarts it'}",
+      "ttft_s": null,
+      "total_s": 70.396,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 1
+     }
+    ],
+    "prompt_tps": null,
+    "ttft_s": null,
+    "prompt_tokens": null,
+    "reused_tokens": null
+   }
+  },
+  "agent": {
+   "corpus": "repo_docs",
+   "corpus_files": [
+    "README.md",
+    "docs/HOW_IT_WORKS.md",
+    "docs/DETAILS.md",
+    "docs/INSTALL.md",
+    "docs/MODELS.md"
+   ],
+   "corpus_sha256": "7b2fb029303d",
+   "sessions": [
+    [
+     {
+      "ok": false,
+      "err": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the GPU reported a fatal error 3 times in 10 minutes, so the engine is not started again (the last: fatal GPU error: prefill copy_i32: an illegal memory '",
+      "ttft_s": null,
+      "total_s": 0.278,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0,
+      "turn": 0
+     }
+    ],
+    [
+     {
+      "ok": false,
+      "err": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the GPU reported a fatal error 3 times in 10 minutes, so the engine is not started again (the last: fatal GPU error: prefill copy_i32: an illegal memory '",
+      "ttft_s": null,
+      "total_s": 0.251,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 1,
+      "turn": 0
+     }
+    ]
+   ],
+   "hit_pct": null,
+   "reread_tokens": {
+    "median": 0.0,
+    "min": 0,
+    "max": 0,
+    "n": 2
+   },
+   "new_tokens": {
+    "median": 0.0,
+    "min": 0,
+    "max": 0,
+    "n": 2
+   },
+   "turn_ttft_s": null,
+   "last_turn_prompt_tokens": null,
+   "turn_decode_tps": null,
+   "first_turn_ttft_s": null
+  },
+  "clients": {},
+  "skipped": {},
+  "failures": [
+   {
+    "where": "chat",
+    "error": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: verify: layer 32 never rang (an illegal memory access was encountered); the next request restarts it'}"
+   },
+   {
+    "where": "16K",
+    "error": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: prefill copy_i32: an illegal memory access was encountered; the next request restarts it'}"
+   },
+   {
+    "where": "16K",
+    "error": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: prefill copy_i32: an illegal memory access was encountered; the next request restarts it'}"
+   },
+   {
+    "where": "agent",
+    "error": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the GPU reported a fatal error 3 times in 10 minutes, so the engine is not started again (the last: fatal GPU error: prefill copy_i32: an illegal memory '"
+   },
+   {
+    "where": "agent",
+    "error": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the GPU reported a fatal error 3 times in 10 minutes, so the engine is not started again (the last: fatal GPU error: prefill copy_i32: an illegal memory '"
+   }
+  ]
+ }
+}

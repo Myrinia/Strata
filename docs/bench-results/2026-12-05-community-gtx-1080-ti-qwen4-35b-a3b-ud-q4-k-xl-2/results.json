@@ -1,0 +1,417 @@
+{
+ "schema": 1,
+ "tool": "tools/strata_bench.py",
+ "date": "2026-12-05",
+ "params": {
+  "runs": 2,
+  "think": false,
+  "clients": 0,
+  "long": false,
+  "started_server": false,
+  "command": "python tools/strata_bench.py --runs 2"
+ },
+ "elapsed_s": 225.9678876399994,
+ "machine": {
+  "gpu": [
+   "NVIDIA GeForce GTX 1080 Ti"
+  ],
+  "gpu_vram_mib": 11264,
+  "gpu_driver": "580.178.04",
+  "gpu_detail": [
+   {
+    "power_limit_w": "300.00",
+    "power_draw_w": "77.40",
+    "pcie": "gen3 x16",
+    "pstate": "P0",
+    "temp_c": "44"
+   }
+  ],
+  "cuda": "13.0",
+  "engine_build": null,
+  "cpu": "Intel(R) Core(TM) i7-10700K CPU @ 3.80GHz",
+  "cpu_cores": 8,
+  "storage": "sda     WDC WD5000LPCX-24C6HT0 sata; zram0; nvme0n1 GIGABYTE G440E1TB      nvme",
+  "cpu_threads": 16,
+  "ram_gib": 31.3,
+  "os": "Linux 6.12.118+deb13-amd64",
+  "python": "3.13.5",
+  "strata_version": "0.1.73",
+  "strata_commit": null,
+  "engine_version": null,
+  "model": "qwen4-35b-a3b-ud-q4_k_xl",
+  "quant": null,
+  "context": 131072,
+  "parallel_slots": null,
+  "config": {},
+  "launch": null,
+  "engine_info": {
+   "model": "qwen4-35b-a3b-ud-q4_k_xl",
+   "max_context": 131072,
+   "images": true,
+   "gen": 1
+  },
+  "vram_after": {
+   "elastic": false
+  }
+ },
+ "results": {
+  "chat": {
+   "requests": [
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.807,
+     "total_s": 3.597,
+     "prompt_tokens": 62,
+     "reused_tokens": 0,
+     "read_tokens": 62,
+     "generated_tokens": 100,
+     "prompt_tps": 80.3,
+     "prompt_tps_source": "engine",
+     "decode_tps": 35.4,
+     "decode_tps_source": "engine",
+     "prompt_ms": 772.1,
+     "decode_ms": 2821.1,
+     "drafts_offered": 116,
+     "drafts_accepted": 59,
+     "run": 0,
+     "prompt": 0
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 1.181,
+     "total_s": 4.093,
+     "prompt_tokens": 54,
+     "reused_tokens": 0,
+     "read_tokens": 54,
+     "generated_tokens": 100,
+     "prompt_tps": 46.6,
+     "prompt_tps_source": "engine",
+     "decode_tps": 34.1,
+     "decode_tps_source": "engine",
+     "prompt_ms": 1157.9,
+     "decode_ms": 2931.1,
+     "drafts_offered": 144,
+     "drafts_accepted": 51,
+     "run": 0,
+     "prompt": 1
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.762,
+     "total_s": 3.616,
+     "prompt_tokens": 57,
+     "reused_tokens": 0,
+     "read_tokens": 57,
+     "generated_tokens": 100,
+     "prompt_tps": 77.5,
+     "prompt_tps_source": "engine",
+     "decode_tps": 34.8,
+     "decode_tps_source": "engine",
+     "prompt_ms": 735.4,
+     "decode_ms": 2877.0,
+     "drafts_offered": 143,
+     "drafts_accepted": 52,
+     "run": 0,
+     "prompt": 2
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.88,
+     "total_s": 3.43,
+     "prompt_tokens": 62,
+     "reused_tokens": 0,
+     "read_tokens": 62,
+     "generated_tokens": 100,
+     "prompt_tps": 72.7,
+     "prompt_tps_source": "engine",
+     "decode_tps": 38.8,
+     "decode_tps_source": "engine",
+     "prompt_ms": 852.7,
+     "decode_ms": 2574.4,
+     "drafts_offered": 114,
+     "drafts_accepted": 61,
+     "run": 1,
+     "prompt": 0
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.626,
+     "total_s": 3.356,
+     "prompt_tokens": 54,
+     "reused_tokens": 0,
+     "read_tokens": 54,
+     "generated_tokens": 100,
+     "prompt_tps": 89.4,
+     "prompt_tps_source": "engine",
+     "decode_tps": 36.4,
+     "decode_tps_source": "engine",
+     "prompt_ms": 604.0,
+     "decode_ms": 2749.0,
+     "drafts_offered": 159,
+     "drafts_accepted": 46,
+     "run": 1,
+     "prompt": 1
+    },
+    {
+     "ok": true,
+     "err": null,
+     "ttft_s": 0.732,
+     "total_s": 3.266,
+     "prompt_tokens": 57,
+     "reused_tokens": 0,
+     "read_tokens": 57,
+     "generated_tokens": 100,
+     "prompt_tps": 81.1,
+     "prompt_tps_source": "engine",
+     "decode_tps": 39.1,
+     "decode_tps_source": "engine",
+     "prompt_ms": 703.1,
+     "decode_ms": 2559.4,
+     "drafts_offered": 138,
+     "drafts_accepted": 53,
+     "run": 1,
+     "prompt": 2
+    }
+   ],
+   "decode_tps": {
+    "median": 35.9,
+    "min": 34.1,
+    "max": 39.1,
+    "n": 6
+   },
+   "ttft_s": {
+    "median": 0.784,
+    "min": 0.626,
+    "max": 1.181,
+    "n": 6
+   },
+   "generated_tokens": {
+    "median": 100.0,
+    "min": 100,
+    "max": 100,
+    "n": 6
+   },
+   "prompt_tokens": {
+    "median": 57.0,
+    "min": 54,
+    "max": 62,
+    "n": 6
+   }
+  },
+  "prompts": {
+   "4K": {
+    "target_tokens": 4096,
+    "requests": [
+     {
+      "ok": true,
+      "err": null,
+      "ttft_s": 6.287,
+      "total_s": 7.074,
+      "prompt_tokens": 4020,
+      "reused_tokens": 0,
+      "read_tokens": 4020,
+      "generated_tokens": 24,
+      "prompt_tps": 642.6,
+      "prompt_tps_source": "engine",
+      "decode_tps": 29.6,
+      "decode_tps_source": "engine",
+      "prompt_ms": 6256.2,
+      "decode_ms": 809.9,
+      "drafts_offered": 36,
+      "drafts_accepted": 11,
+      "run": 0
+     },
+     {
+      "ok": true,
+      "err": null,
+      "ttft_s": 5.809,
+      "total_s": 6.402,
+      "prompt_tokens": 4020,
+      "reused_tokens": 0,
+      "read_tokens": 4020,
+      "generated_tokens": 24,
+      "prompt_tps": 695.5,
+      "prompt_tps_source": "engine",
+      "decode_tps": 39.1,
+      "decode_tps_source": "engine",
+      "prompt_ms": 5779.8,
+      "decode_ms": 614.1,
+      "drafts_offered": 39,
+      "drafts_accepted": 10,
+      "run": 1
+     }
+    ],
+    "prompt_tps": {
+     "median": 669.05,
+     "min": 642.6,
+     "max": 695.5,
+     "n": 2
+    },
+    "ttft_s": {
+     "median": 6.048,
+     "min": 5.809,
+     "max": 6.287,
+     "n": 2
+    },
+    "prompt_tokens": {
+     "median": 4020.0,
+     "min": 4020,
+     "max": 4020,
+     "n": 2
+    },
+    "reused_tokens": {
+     "median": 0.0,
+     "min": 0,
+     "max": 0,
+     "n": 2
+    }
+   },
+   "16K": {
+    "target_tokens": 16384,
+    "requests": [
+     {
+      "ok": false,
+      "err": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: prefill copy_i32: an illegal memory access was encountered; the next request restarts it'}",
+      "ttft_s": null,
+      "total_s": 2.16,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0
+     },
+     {
+      "ok": false,
+      "err": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the engine exited before it was ready (see <home>/strata-port/qwen4-35b-sm61.log)\\\\nthe engine process ended: killed by signal 15 (SIGTERM, Terminated'",
+      "ttft_s": null,
+      "total_s": 94.694,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 1
+     }
+    ],
+    "prompt_tps": null,
+    "ttft_s": null,
+    "prompt_tokens": null,
+    "reused_tokens": null
+   }
+  },
+  "agent": {
+   "corpus": "repo_docs",
+   "corpus_files": [
+    "README.md",
+    "docs/HOW_IT_WORKS.md",
+    "docs/DETAILS.md",
+    "docs/INSTALL.md",
+    "docs/MODELS.md"
+   ],
+   "corpus_sha256": "7b2fb029303d",
+   "sessions": [
+    [
+     {
+      "ok": false,
+      "err": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the engine exited before it was ready (see <home>/strata-port/qwen4-35b-sm61.log)\\\\nthe engine process ended: killed by signal 15 (SIGTERM, Terminated'",
+      "ttft_s": null,
+      "total_s": 82.586,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 0,
+      "turn": 0
+     }
+    ],
+    [
+     {
+      "ok": false,
+      "err": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"The engine stopped 3 times in 10 minutes, so it is not started again for now (restarting does not help when the same fault repeats). The last thing it sa'",
+      "ttft_s": null,
+      "total_s": 0.012,
+      "prompt_tokens": null,
+      "reused_tokens": null,
+      "read_tokens": null,
+      "generated_tokens": 0,
+      "prompt_tps": null,
+      "prompt_tps_source": null,
+      "decode_tps": null,
+      "decode_tps_source": null,
+      "prompt_ms": null,
+      "decode_ms": null,
+      "drafts_offered": null,
+      "drafts_accepted": null,
+      "run": 1,
+      "turn": 0
+     }
+    ]
+   ],
+   "hit_pct": null,
+   "reread_tokens": {
+    "median": 0.0,
+    "min": 0,
+    "max": 0,
+    "n": 2
+   },
+   "new_tokens": {
+    "median": 0.0,
+    "min": 0,
+    "max": 0,
+    "n": 2
+   },
+   "turn_ttft_s": null,
+   "last_turn_prompt_tokens": null,
+   "turn_decode_tps": null,
+   "first_turn_ttft_s": null
+  },
+  "clients": {},
+  "skipped": {},
+  "failures": [
+   {
+    "where": "16K",
+    "error": "{'type': 'server_error', 'message': 'the GPU reported a fatal error and the engine ended: prefill copy_i32: an illegal memory access was encountered; the next request restarts it'}"
+   },
+   {
+    "where": "16K",
+    "error": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the engine exited before it was ready (see <home>/strata-port/qwen4-35b-sm61.log)\\\\nthe engine process ended: killed by signal 15 (SIGTERM, Terminated'"
+   },
+   {
+    "where": "agent",
+    "error": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"the engine exited before it was ready (see <home>/strata-port/qwen4-35b-sm61.log)\\\\nthe engine process ended: killed by signal 15 (SIGTERM, Terminated'"
+   },
+   {
+    "where": "agent",
+    "error": "HTTP 503: b'{\"error\": {\"type\": \"server_error\", \"message\": \"The engine stopped 3 times in 10 minutes, so it is not started again for now (restarting does not help when the same fault repeats). The last thing it sa'"
+   }
+  ]
+ }
+}

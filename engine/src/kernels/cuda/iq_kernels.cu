@@ -42,6 +42,9 @@
 #include <type_traits>
 
 namespace strata::kernels {
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+#include "kq_expert_sm60.cuh"
+#endif
 namespace {
 
 void check(const char* what) {
@@ -288,6 +291,32 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
     const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
     const int sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
+}
+
+// IQ1_S (ggml type 19, 50 B per 256 values): 8 sub-blocks of 32, one uint16 qh each - 4 grid lookups (3 high bits
+// each), a 3-bit scale in bits 12-14 (dl = d * (2 s + 1)) and the delta's sign in bit 15.  One call of
+// Fmt<19>::dot is one sub-block: iqs = the sub-block, 4 lookups of 8 values (the CPU dequant is dequant_iq1_s).
+__device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+    const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
+    // qs sits at offset 2 of the 50-byte block (odd kbx: 52 - aligned; even: 2 - not), so read bytes, not get_int_b4
+    const uint8_t* qs = bq1->qs + 4 * iqs;
+    const int qhl = bq1->qh[iqs];
+    const float d = __half2float(bq1->d) * __low2float(bq8_1[iqs].ds);
+    // the GPU grid stores value + 1 in the nibbles, so sumi counts one extra u per value: delta - 1 folds it out
+    const float delta = (qhl & 0x8000 ? -1.0f : 1.0f) * IQ1S_DELTA - 1.0f;
+    int sumi = 0, sumy = 0;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int grid = iq1s_grid_gpu[qs[l] | (((qhl >> 3 * l) & 7) << 8)];
+        const int u0 = get_int_b4(bq8_1[iqs].qs, 2 * l + 0);
+        const int u1 = get_int_b4(bq8_1[iqs].qs, 2 * l + 1);
+        sumi = ggml_cuda_dp4a(grid & 0x0F0F0F0F, u0, sumi);
+        sumi = ggml_cuda_dp4a((grid >> 4) & 0x0F0F0F0F, u1, sumi);
+        sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+        sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+    }
+    return d * (2 * ((qhl >> 12) & 7) + 1) * ((float) sumi + delta * (float) sumy);
 }
 
 __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
@@ -868,76 +897,88 @@ __device__ __forceinline__ float vec_dot_tqp_q8_1(const void* __restrict__ vbq, 
 // ---------------------------------------------------------------- the formats
 // qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template<int TY> struct Fmt;
-template<> struct Fmt<16> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<17> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<18> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_xxs_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<20> { static constexpr int qk = 32, ipb = 2, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<21> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq3_s_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_0_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<10> { static constexpr int qk = 256, ipb = 8, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q2_K_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<11> { static constexpr int qk = 256, ipb = 8, step = 1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q3_K_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<12> { static constexpr int qk = 256, ipb = QI4_K / VDR_Q4_K, step = VDR_Q4_K;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_K_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<13> { static constexpr int qk = 256, ipb = QI5_K / VDR_Q5_K, step = VDR_Q5_K;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_K_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<14> { static constexpr int qk = 256, ipb = QI6_K / VDR_Q6_K, step = VDR_Q6_K;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q6_K_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<7> { static constexpr int qk = 32, ipb = QI5_1 / VDR_Q5_1, step = VDR_Q5_1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_1_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<2> { static constexpr int qk = 32, ipb = QI4_0 / VDR_Q4_0, step = VDR_Q4_0;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_0_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<3> { static constexpr int qk = 32, ipb = QI4_1 / VDR_Q4_1, step = VDR_Q4_1;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_1_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0, step = VDR_Q5_0;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
-template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
+#define STRATA_FMT(T, QK, IPB, STEP, DOT) template<> struct Fmt<T> { static constexpr int qk = QK, ipb = IPB, step = STEP; \
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return DOT(v, y, kbx, iqs); } };
+STRATA_FMT(16, 256, 8, 2, vec_dot_iq2_xxs_q8_1)
+STRATA_FMT(17, 256, 8, 2, vec_dot_iq2_xs_q8_1)
+STRATA_FMT(18, 256, 8, 2, vec_dot_iq3_xxs_q8_1)
+STRATA_FMT(20, 32, 2, 2, vec_dot_iq4_nl_q8_1)
+STRATA_FMT(21, 256, 8, 2, vec_dot_iq3_s_q8_1)
+STRATA_FMT(23, 256, 8, 4, vec_dot_iq4_xs_q8_1)
+STRATA_FMT(22, 256, 8, 2, vec_dot_iq2_s_q8_1)
+STRATA_FMT(29, 256, 8, 1, vec_dot_iq1_m_q8_1)
+STRATA_FMT(42, 64, 2, 1, vec_dot_q2_0_q8_1)
+STRATA_FMT(10, 256, 8, 1, vec_dot_q2_K_q8_1)
+STRATA_FMT(11, 256, 8, 1, vec_dot_q3_K_q8_1)
+STRATA_FMT(12, 256, QI4_K / VDR_Q4_K, VDR_Q4_K, vec_dot_q4_K_q8_1)
+STRATA_FMT(19, 256, 8, 1, vec_dot_iq1_s_q8_1)
+STRATA_FMT(13, 256, QI5_K / VDR_Q5_K, VDR_Q5_K, vec_dot_q5_K_q8_1)
+STRATA_FMT(14, 256, QI6_K / VDR_Q6_K, VDR_Q6_K, vec_dot_q6_K_q8_1)
+STRATA_FMT(7, 32, QI5_1 / VDR_Q5_1, VDR_Q5_1, vec_dot_q5_1_q8_1)
+STRATA_FMT(2, 32, QI4_0 / VDR_Q4_0, VDR_Q4_0, vec_dot_q4_0_q8_1)
+STRATA_FMT(3, 32, QI4_1 / VDR_Q4_1, VDR_Q4_1, vec_dot_q4_1_q8_1)
+STRATA_FMT(6, 32, QI5_0 / VDR_Q5_0, VDR_Q5_0, vec_dot_q5_0_q8_1)
+STRATA_FMT(8, 32, QI8_0 / VDR_Q8_0, VDR_Q8_0, vec_dot_q8_0_q8_1)
 // APR trellis types: 8 lanes of 4 steps per 128-value block, iqs = 4 * lane
-template<> struct Fmt<144> { static constexpr int qk = 128, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<144>(v, y, kbx, iqs); } };
-template<> struct Fmt<145> { static constexpr int qk = 128, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<145>(v, y, kbx, iqs); } };
-template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tq_q8_1<146>(v, y, kbx, iqs); } };
+STRATA_FMT(144, 128, 8, 4, vec_dot_tq_q8_1<144>)
+STRATA_FMT(145, 128, 8, 4, vec_dot_tq_q8_1<145>)
+STRATA_FMT(146, 128, 8, 4, vec_dot_tq_q8_1<146>)
 // Gyro-L pair trellis: 8 lanes of 8 steps (16 values) per 128-value block
-#define STRATA_TQP_FMT(T) template<> struct Fmt<T> { static constexpr int qk = 128, ipb = 8, step = 4; \
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_tqp_q8_1<T>(v, y, kbx, iqs); } };
-STRATA_TQP_FMT(147)
-STRATA_TQP_FMT(148)
-STRATA_TQP_FMT(149)
-#undef STRATA_TQP_FMT
+STRATA_FMT(147, 128, 8, 4, vec_dot_tqp_q8_1<147>)
+STRATA_FMT(148, 128, 8, 4, vec_dot_tqp_q8_1<148>)
+STRATA_FMT(149, 128, 8, 4, vec_dot_tqp_q8_1<149>)
+
+// One table for the types dq_dispatch, is_iq and iq_row_bytes accept: type, dequantizer, row bytes, is_iq flag.
+// (Type 30 BF16 is dequantized but is not an IQ type; type 14 Q6_K is an expert/prompt type only in Q6K_EXPERTS builds.)
+#ifdef STRATA_Q6K_EXPERTS
+#define STRATA_Q6K_IQ 1
+#else
+#define STRATA_Q6K_IQ 0
+#endif
+#define STRATA_DQ_ROW(BLK, QK) ((size_t) (n / (QK)) * sizeof(BLK))
+#define STRATA_DQ_TYPES(X) \
+    X(2, dq_q4_0, STRATA_DQ_ROW(block_q4_0, 32), 1) \
+    X(3, dq_q4_1, STRATA_DQ_ROW(block_q4_1, 32), 1) \
+    X(6, dq_q5_0, STRATA_DQ_ROW(block_q5_0, 32), 1) \
+    X(7, dq_q5_1, STRATA_DQ_ROW(block_q5_1, 32), 1) \
+    X(8, dq_q8_0, STRATA_DQ_ROW(block_q8_0, 32), 1) \
+    X(10, dq_q2_k, STRATA_DQ_ROW(block_q2_K, 256), 1) \
+    X(11, dq_q3_k, STRATA_DQ_ROW(block_q3_K, 256), 1) \
+    X(12, dq_q4_k, STRATA_DQ_ROW(block_q4_K, 256), 1) \
+    X(13, dq_q5_k, STRATA_DQ_ROW(block_q5_K, 256), 1) \
+    X(14, dq_q6_k, STRATA_DQ_ROW(block_q6_K, 256), STRATA_Q6K_IQ) \
+    X(16, dq_iq2_xxs, STRATA_DQ_ROW(block_iq2_xxs, 256), 1) \
+    X(17, dq_iq2_xs, STRATA_DQ_ROW(block_iq2_xs, 256), 1) \
+    X(18, dq_iq3_xxs, STRATA_DQ_ROW(block_iq3_xxs, 256), 1) \
+    X(19, dq_iq1_s, STRATA_DQ_ROW(block_iq1_s, 256), 1) \
+    X(20, dq_iq4_nl, STRATA_DQ_ROW(block_iq4_nl, 32), 1) \
+    X(21, dq_iq3_s, STRATA_DQ_ROW(block_iq3_s, 256), 1) \
+    X(22, dq_iq2_s, STRATA_DQ_ROW(block_iq2_s, 256), 1) \
+    X(23, dq_iq4_xs, STRATA_DQ_ROW(block_iq4_xs, 256), 1) \
+    X(29, dq_iq1_m, STRATA_DQ_ROW(block_iq1_m, 256), 1) \
+    X(30, dq_bf16, ((size_t) n * 2), 0) \
+    X(40, dq_nvfp4, STRATA_DQ_ROW(block_nvfp4, 64), 1) \
+    X(42, dq_q2_0, STRATA_DQ_ROW(block_q2_0, 64), 1) \
+    X(144, dq_tq<144>, STRATA_DQ_ROW(block_tq2_t, 128), 1) \
+    X(145, dq_tq<145>, STRATA_DQ_ROW(block_tqk6, 128), 1) \
+    X(146, dq_tq<146>, STRATA_DQ_ROW(block_tqk7, 128), 1) \
+    X(147, dq_tqp<147>, STRATA_DQ_ROW(block_tqp5, 128), 1) \
+    X(148, dq_tqp<148>, STRATA_DQ_ROW(block_tqp6, 128), 1) \
+    X(149, dq_tqp<149>, STRATA_DQ_ROW(block_tqp7, 128), 1)
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_Q6K_FMT(X) X(14)
 #else
-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+#define STRATA_Q6K_FMT(X)
 #endif
+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) STRATA_Q6K_FMT(X) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
 // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
 // Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
-#ifdef STRATA_Q6K_EXPERTS
-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
-#else
-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
-#endif
-#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
-template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
-    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) STRATA_Q6K_FMT(X) X(40) X(144) X(146) X(147) X(148) X(149)
+#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
+STRATA_FMT(40, 64, 2, 4, vec_dot_nvfp4_q8_1)     // NVFP4: 2 calls of 32 values
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -3281,6 +3322,22 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     grid32[0] &= 0x0f0f0f0f;
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
 }
+// IQ1_S: 32 threads, each writes 8 values (il 0..3 = the sub-block's 4 grid lookups, ib 0..7 = the sub-block).
+template<typename dst_t>
+__device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_iq1_s* x = (const block_iq1_s*) vx;
+    const int64_t il = tid / 8, ib = tid % 8;
+    dst_t* y = yy + 32 * ib + 8 * il;
+    const int qh = x[ibs].qh[ib];
+    const float d = (float) x[ibs].d * (2 * ((qh >> 12) & 7) + 1);
+    const float delta = (qh & 0x8000 ? -1.0f : 1.0f) * IQ1S_DELTA - 1.0f;   // the grid's nibbles hold value + 1
+    uint32_t grid32[2];
+    const int8_t* q = (const int8_t*) grid32;
+    grid32[0] = iq1s_grid_gpu[x[ibs].qs[4 * ib + il] | (((qh >> 3 * il) & 7) << 8)];
+    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
+    grid32[0] &= 0x0f0f0f0f;
+    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
+}
 template<typename dst_t>
 __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
@@ -3578,33 +3635,9 @@ __device__ void dq_tqp(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
-        case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
-        case 17: dq_iq2_xs(vx, ibs, y, tid); break;
-        case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case 20: dq_iq4_nl(vx, ibs, y, tid); break;
-        case 21: dq_iq3_s(vx, ibs, y, tid); break;
-        case 22: dq_iq2_s(vx, ibs, y, tid); break;
-        case 29: dq_iq1_m(vx, ibs, y, tid); break;
-        case 23: dq_iq4_xs(vx, ibs, y, tid); break;
-        case 10: dq_q2_k(vx, ibs, y, tid); break;
-        case 11: dq_q3_k(vx, ibs, y, tid); break;
-        case 42: dq_q2_0(vx, ibs, y, tid); break;
-        case 12: dq_q4_k(vx, ibs, y, tid); break;
-        case 13: dq_q5_k(vx, ibs, y, tid); break;
-        case 14: dq_q6_k(vx, ibs, y, tid); break;   // the Q6K_EXPERTS kernels, and the token embedding (Gyro-S)
-        case 7: dq_q5_1(vx, ibs, y, tid); break;
-        case 6: dq_q5_0(vx, ibs, y, tid); break;
-        case 2: dq_q4_0(vx, ibs, y, tid); break;
-        case 3: dq_q4_1(vx, ibs, y, tid); break;
-        case 40: dq_nvfp4(vx, ibs, y, tid); break;
-        case 8: dq_q8_0(vx, ibs, y, tid); break;
-        case 30: dq_bf16(vx, ibs, y, tid); break;
-        case 144: dq_tq<144>(vx, ibs, y, tid); break;
-        case 145: dq_tq<145>(vx, ibs, y, tid); break;
-        case 146: dq_tq<146>(vx, ibs, y, tid); break;
-        case 147: dq_tqp<147>(vx, ibs, y, tid); break;
-        case 148: dq_tqp<148>(vx, ibs, y, tid); break;
-        case 149: dq_tqp<149>(vx, ibs, y, tid); break;
+#define STRATA_DQ_CASE(TY, DQ, ROW, IQ) case TY: DQ(vx, ibs, y, tid); break;
+        STRATA_DQ_TYPES(STRATA_DQ_CASE)
+#undef STRATA_DQ_CASE
         default: break;
     }
 }
@@ -3644,12 +3677,12 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
-#ifdef STRATA_Q6K_EXPERTS
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
-#else
-           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
-#endif
+    switch (t) {
+#define STRATA_IQ_CASE(TY, DQ, ROW, IQ) case TY: return (IQ) != 0;
+        STRATA_DQ_TYPES(STRATA_IQ_CASE)
+#undef STRATA_IQ_CASE
+        default: return false;
+    }
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
@@ -5653,33 +5686,9 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 1
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
-        case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
-        case 144: return (size_t) (n / 128) * sizeof(block_tq2_t);   // APR trellis types
-        case 145: return (size_t) (n / 128) * sizeof(block_tqk6);
-        case 146: return (size_t) (n / 128) * sizeof(block_tqk7);
-        case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
-        case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
-        case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
+#define STRATA_ROW_CASE(TY, DQ, ROW, IQ) case TY: return ROW;
+        STRATA_DQ_TYPES(STRATA_ROW_CASE)
+#undef STRATA_ROW_CASE
         default: return 0;
     }
 }
@@ -6862,17 +6871,22 @@ const char* i8_device_gcn() {
 struct I8Volta {
     bool on = false;
     size_t smem_sm = 0, reserved = 0;
+    bool pascal_grid = false;   // sm61-port: upstream b569fd72 cherry-pick (opt-in sm61 larger INT8 tiles)
 };
 I8Volta i8_volta() {
 #if defined(__HIPCC__)
     return {};
 #else
-    static const int sw = strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_SM70"));
+    static const bool volta = strata::kernels::i8_volta_rule_on(strata::kernels::i8_switch_parse(std::getenv("STRATA_I8_SM70")));
+    static const bool pascal = [] {
+        const char* v = std::getenv("STRATA_I8_PASCAL_GRID");
+        return v && v[0] == '1';
+    }();
     static std::mutex mu;
     static I8Volta per[64];
     static bool done[64] = {};
     int dev = 0;
-    if (!strata::kernels::i8_volta_rule_on(sw) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return {};
+    if ((!volta && !pascal) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return {};
     std::lock_guard<std::mutex> lk(mu);
     if (!done[dev]) {
         done[dev] = true;
@@ -6881,7 +6895,7 @@ I8Volta i8_volta() {
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
         if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess) { cudaGetLastError(); res = 0; }
-        per[dev] = {strata::cc_of(major, minor) == 70 && sm > 0, (size_t) sm, (size_t) res};
+        per[dev] = {volta && strata::cc_of(major, minor) == 70 && sm > 0, (size_t) sm, (size_t) res, pascal && major == 6 && minor == 1};
     }
     return per[dev];
 #endif
@@ -6950,9 +6964,34 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
     return hqb + (size_t) (cap_groups + 1) * sizeof(int32_t);
 }
 
+static bool i8_q4k_down_enabled() noexcept {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool env_on = [] {
+        const char* v = std::getenv("STRATA_I8_Q4K_DOWN");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!env_on) return false;
+    static std::atomic<int> per[64] = {};   // 0 unknown, 1 sm_61, 2 other
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int st = per[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        st = (major == 6 && minor == 1) ? 1 : 2;
+        per[dev].store(st, std::memory_order_release);
+    }
+    return st == 1;
+#endif
+}
+
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
+    if (L.d_type == 12 && (!i8_q4k_down_enabled() || (L.down_off & 3u) != 0)) return false;
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
-           L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
+           L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
 }
 
@@ -7003,6 +7042,27 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + hqb);
     int tm = i8_env_int("STRATA_I8_TM", 0);   // research: the tile code (2, 3 or 4 rows of 16 entries per thread -> 32, 48 or 64 entries; 8 = variant B, 128 entries)
     const int64_t avg = cap_entries / cap_groups;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    // W4-D (STRATA_PF_EXPERT_COLD_SPLIT=1): route cold prefill expert calls (avg <= 8 entries/group) on sm_61
+    // directly to the NCM=8 DP4A decode kernels (avoids BM=32 tile padding waste, 0 D2H sync, 0 extra scratch).
+    static const bool cold_split_on = [] {
+        const char* v = std::getenv("STRATA_PF_EXPERT_COLD_SPLIT");
+        const bool yes = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (yes && kqsm60::is_sm61_device()) {
+            std::fprintf(stderr, "native_expert_i8: sm_61 cold-expert routing (avg <= 8 -> NCM=8 DP4A) active (STRATA_PF_EXPERT_COLD_SPLIT=1)\n");
+        }
+        return yes;
+    }();
+    if (cold_split_on && kqsm60::is_sm61_device() && avg <= 8 &&
+        kqexp60::takes_gu(L) && kqexp60::takes_down(L)) {
+        const long long gy = std::min<int64_t>(cap_groups, 256);
+        kqexp60::launch_gu<true>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, (const block_q8_1*) x_q8_1, hq);
+        check("native_expert_i8/cold_gu");
+        kqexp60::launch_down(L, gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+        check("native_expert_i8/cold_down");
+        return;
+    }
+#endif
     const bool b_ok = L.n_embd % 128 == 0 && L.n_ff % 64 == 0;
     const bool tm_set = tm > 0;
     if (tm <= 0) tm = (avg >= 96 && b_ok) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (avg + 8) / 16));
@@ -7017,12 +7077,37 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
-    const bool gg = vo.on && i8_gg_type(L.gu_type);
+    bool gg = vo.on && i8_gg_type(L.gu_type);
     if (vo.on && !tm_set) tm = strata::kernels::i8_tile_two_blocks(tm, i8_smem_bytes(L.gu_type, L.d_type, 2, gg), i8_smem_bytes(L.gu_type, L.d_type, 3, gg),
                                                                   i8_smem_bytes(L.gu_type, L.d_type, 4, gg), vo.smem_sm, vo.reserved);
     if (vo.on && !tm_set) tm = strata::kernels::i8_tile_volta(tm, avg, h_ok);   // the tensor-core form from kI8hMinAvg entries an expert (i8_expert_rule.hpp)
     const size_t smem_limit = i8_smem_limit();   // a tile that does not fit the device's shared memory per block falls to the next smaller one
-    while (tm > 2 && i8_smem_bytes(L.gu_type, L.d_type, tm, gg) > smem_limit) tm = tm == 8 || tm == 5 ? 4 : tm - 1;
+    const auto fitting_tile = [&](bool global_grid) {
+        int t = tm;
+        while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
+            t = t == 8 || t == 5 ? 4 : t - 1;
+        return t;
+    };
+    const int stock_tile = fitting_tile(gg);
+    if (vo.pascal_grid && i8_gg_type(L.gu_type)) {
+        // sm61-port: upstream b569fd72 cherry-pick — keep the shared table unless global lookup lets Pascal launch a larger tile.
+        const int global_tile = fitting_tile(true);
+        if (global_tile > stock_tile) {
+            tm = global_tile;
+            gg = true;
+        } else {
+            tm = stock_tile;
+        }
+    } else {
+        tm = stock_tile;
+    }
+    if (L.d_type == 12 && i8_q4k_down_enabled()) {
+        if (!tm_set && tm > 2) tm = 2;   // sm_61: keep Q4_K down at TM=2 (39,952 B smem -> 2 CTAs/SM, 0 spills)
+        static std::atomic<bool> said_q4k{false};
+        if (!said_q4k.exchange(true))
+            std::fprintf(stderr, "native_expert_i8: sm_61 Q4_K down active (STRATA_I8_Q4K_DOWN=1, TM=%d, smem=%zu B)\n",
+                         tm, i8_smem_bytes(L.gu_type, L.d_type, tm, gg));
+    }
     const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
@@ -7046,6 +7131,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
     else if (L.d_type == 7) i8_launch<7, false>(tm, a, s);
+    else if (L.d_type == 12) i8_launch<12, false>(tm, a, s);
     else if (L.d_type == 13) i8_launch<13, false>(tm, a, s);
     else if (L.d_type == 14) i8_launch<14, false>(tm, a, s);
     else i8_launch<42, false>(tm, a, s);
@@ -7202,8 +7288,21 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #endif
 #endif
+    bool kq_gu_done = false;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (!nib_layout(L) && kqexp60::use_gu(L) && g_exp_phase != 2) {
+        if (g_exp_phase == 3) {
+            kqexp60::launch_gu<false>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq, gate, up);
+            check("native_expert_grouped/gu kq sm60 raw");
+            return;
+        }
+        kqexp60::launch_gu<true>(L, gy, s, grp_ptr, grp_start, n_groups, ent_tok, X, hq);
+        check("native_expert_grouped/gu kq sm60");
+        kq_gu_done = true;
+    }
+#endif
 #if STRATA_EXP_LAYOUTS
-    const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+    const bool fused_gu = !kq_gu_done && !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                            L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
@@ -7239,11 +7338,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
 #endif
     // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
-    bool gs_done = false;
+    bool gs_done = kq_gu_done;
 #if STRATA_EXP_LAYOUTS
-    const bool gs_layout = !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
+    const bool gs_layout = !kq_gu_done && !fused_gu && (em0 == 0 || (em0 >= 5 && kExpFallback == 0));
 #else
-    const bool gs_layout = true;
+    const bool gs_layout = !kq_gu_done;
 #endif
     if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
         switch (L.gu_type) {
@@ -7337,6 +7436,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+    if (kqexp60::use_down(L)) {
+        kqexp60::launch_down(L, gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out);
+        check("native_expert_grouped/down kq sm60");
+        return;
+    }
+#endif
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
     const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block

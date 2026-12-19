@@ -14,6 +14,249 @@
 
 namespace strata::prefill {
 
+/// Pure route planning: every choice below depends only on the inputs in GemmRouteInput (capability ints,
+/// shape dims, env/config flags), never on CUDA/HIP calls or mutable runtime state.  plan_gemm_route lists
+/// the applicable routes in their original attempt order; opaque adapters may still decline at run time.
+enum class GemmOp : uint8_t { Bf16, F16, Native };
+
+enum class GemmRoute : uint8_t {
+    None = 0,
+    // Gemm::f16_impl
+    HipPfGemm,
+    HipWmma,
+    HipF16Inplace,
+    HipHipBlasLt,
+    Sm60MoeSplitK,
+    Sm60Dense,
+    DenseF32,
+    Rdna2Sgemm,
+    CublasF16,
+    // Gemm::bf16
+    HipWmmaBf16,
+    HipF16IoBf16,
+    HipHipBlasLtBf16,
+    Bf16F16Copies,
+    Bf16F32Copies,
+    Bf16UnpadX,
+    Mxfp8Bf16,
+    CublasBf16,
+    // Gemm::native
+    NativeHipPadded,
+    NativeHipPaddedStride,
+    NativeUnpadX,
+    NativeMmq,
+    NativeSm61Mmq,
+    NativeNvFp4,
+    NativeMxfp8,
+    NativeSliced,
+    NativeSideDequant,
+    NativeDequant,
+};
+
+struct GemmRouteInput {
+    GemmOp op = GemmOp::F16;
+    int64_t T = 0, N = 0, K = 0, ldy = 0, ldx = 0;
+    float beta = 0.0f;
+    bool hip = false;
+    int cc = 0;                 // 10 * major + minor, 0 unknown
+    bool pascal_path = false;   // CUDA build with STRATA_EXPERIMENTAL_SM60
+    bool from_native = false;
+    bool x_f16 = false;
+    bool y_aligned16 = false;
+    int bf16_tc_env = -1;       // STRATA_BF16_TC (-1 unset)
+    int sm60_env = 0;           // STRATA_HGEMM_SM60
+    bool dense_f32_env = false; // STRATA_DENSE_F32 nonzero
+    int dense_f32_forced = -1;  // gemm_set_dense_f32 mode
+    bool hip_wmma = false;      // STRATA_WMMA_GEMM
+    bool hip_wmma_bf16 = true;  // STRATA_WMMA_BF16
+    bool hip_pf = false;        // STRATA_PF_GEMM == 1
+    int64_t hip_pf_min_t = 0;   // STRATA_PF_SWITCH_MIN_T
+    bool hip_f16_io = false;    // Gemm::set_f16_io (and platform f16 io)
+    bool hip_hipblaslt = false; // HIP + STRATA_HIPBLASLT_AVAILABLE
+    int rdna2_mode = 0;         // STRATA_RDNA2_SGEMM: 0 off, 1 gfx103x, 2 all
+    bool rdna2_gfx103x = false; // current device is gfx103x
+    bool pad_env = false;       // STRATA_PF_PAD == 1
+    bool hip_padded_available = false;
+    bool mmq_ready = false;     // enabled && !failed && built && fits(type, N)
+    bool sm61_mmq_ready = false; // CUDA sm_61 DP4A dense MMQ (STRATA_DENSE_MMQ=1)
+    bool mxfp8_enabled = false;
+    int ggml_type = -1;
+    int64_t scratch_elems = 0;
+    bool side_scratch = false;
+};
+
+struct GemmRoutePlan {
+    uint32_t mask = 0;
+    GemmRoute first = GemmRoute::None;
+    int sm60_split_k = 0;
+    bool has(GemmRoute r) const { return (mask & (uint32_t(1) << unsigned(r))) != 0; }
+};
+
+namespace gemm_plan_detail {
+inline void add(GemmRoutePlan& p, GemmRoute r) {
+    if (p.first == GemmRoute::None) p.first = r;
+    p.mask |= uint32_t(1) << unsigned(r);
+}
+}  // namespace gemm_plan_detail
+
+inline int gemm_bf16_path_for(int cc, int forced) {
+    if (forced == 2 && cc > 0) return 1;   // test mode: FP16 path on any card
+    if (cc <= 0 || cc >= 80) return 0;
+    if (cc < 70) return 2;
+    if (forced >= 0) return forced != 0 ? 1 : 0;
+    return cc < 75 ? 1 : 0;
+}
+
+inline int gemm_sm60_effective_mode(int env, int cc) {
+    return env <= 0 || cc != 60 ? 0 : env;
+}
+
+inline bool gemm_dense_f32_selected(int forced, bool env, int cc) {
+    if (forced >= 0) return forced != 0;
+    if (!env) return false;
+    return cc >= 60 && cc < 70;
+}
+
+inline bool gemm_rdna2_selected(int mode, bool gfx103x, int64_t N) {
+    if (mode == 0 || N < 64) return false;
+    return mode == 2 || gfx103x;
+}
+
+inline bool gemm_sm60_dense_takes(int mode, int64_t T, int64_t N, int64_t K) {
+    struct Rule { int min_mode; int64_t N, K, min_t; };
+    static constexpr Rule kRules[] = {
+        {1, 10240, 2560, 128}, {1, 12288, 2560, 128}, {1, 6144, 2560, 128},
+        {1, 2560, 6144, 256},  {1, 2560, 4096, 256},
+        {1, 8192, 2048, 128},  {1, 4096, 2048, 128},
+        {1, 2048, 4096, 256},
+        {3, 320, 10240, 256},  {3, 10240, 320, 256},
+        {3, 256, 8192, 256},   {3, 8192, 256, 256},
+    };
+    for (const Rule& s : kRules)
+        if (mode >= s.min_mode && N == s.N && K == s.K) return T >= s.min_t;
+    return false;
+}
+
+inline int gemm_sm60_moe_splitk(int mode, int64_t T, int64_t N, int64_t K) {
+    struct Rule { int64_t N, K; int64_t t_hi[2]; int s[3]; };
+    static constexpr Rule kRules[] = {
+        {1280, 2560, {256, 768}, {8, 4, 2}},
+        {1024, 2048, {256, 768}, {8, 4, 2}},
+        {2560, 640,  {224, 448}, {4, 2, 1}},
+        {2048, 512,  {224, 448}, {4, 2, 1}},
+    };
+    if (mode < 2) return 0;
+    for (const Rule& r : kRules) {
+        if (N == r.N && K == r.K) {
+            if (T < 48) return 0;
+            if (T < r.t_hi[0]) return r.s[0];
+            if (T < r.t_hi[1]) return r.s[1];
+            return r.s[2];
+        }
+    }
+    return 0;
+}
+
+inline int64_t gemm_dense_f32_min_t(int64_t N, int64_t K) {
+    struct Rule { int64_t N, K, min_t; };
+    static constexpr Rule kRules[] = {
+        {10240, 2560, 256}, {12288, 2560, 256}, {6144, 2560, 512},
+        {2560, 6144, 4096}, {2560, 4096, 4096},
+    };
+    for (const Rule& r : kRules)
+        if (N == r.N && K == r.K) return r.min_t;
+    return 0;
+}
+
+inline bool gemm_mmq_shape_ok(int64_t K, int64_t T, int64_t scratch_elems) {
+    if (K <= 0 || K > 8192 || K % 256 != 0) return false;
+    int64_t R = scratch_elems / (2 * K);
+    if (R > 1024) R = 1024;
+    if (R > T) R = T;
+    return R >= 1;
+}
+
+inline GemmRoutePlan plan_gemm_route(const GemmRouteInput& in) {
+    using gemm_plan_detail::add;
+    GemmRoutePlan p;
+    const bool aligned = in.ldx == 0 || in.ldx == in.K;
+    if (in.op == GemmOp::F16) {
+        if (in.hip) {
+            if (in.hip_pf && in.T >= in.hip_pf_min_t) add(p, GemmRoute::HipPfGemm);
+            if (in.hip_wmma && in.T >= 16 && (in.beta == 0.0f || in.beta == 1.0f))
+                add(p, GemmRoute::HipWmma);
+            if (in.hip_f16_io && in.beta == 0.0f) add(p, GemmRoute::HipF16Inplace);
+            if (in.hip_hipblaslt) add(p, GemmRoute::HipHipBlasLt);
+        } else {
+            const int hm = in.beta == 0.0f ? gemm_sm60_effective_mode(in.sm60_env, in.cc) : 0;
+            if (hm > 0 && in.N <= 16384 && (in.N & 7) == 0 && (in.ldy & 3) == 0 && in.y_aligned16) {
+                if (!in.from_native) {
+                    const int s = gemm_sm60_moe_splitk(hm, in.T, in.N, in.K);
+                    if (s > 0) { add(p, GemmRoute::Sm60MoeSplitK); p.sm60_split_k = s; }
+                } else if (gemm_sm60_dense_takes(hm, in.T, in.N, in.K)) {
+                    add(p, GemmRoute::Sm60Dense);
+                }
+            }
+            const int64_t min_t = in.beta == 0.0f ? gemm_dense_f32_min_t(in.N, in.K) : 0;
+            if (min_t > 0 && in.T >= min_t &&
+                gemm_dense_f32_selected(in.dense_f32_forced, in.dense_f32_env, in.cc))
+                add(p, GemmRoute::DenseF32);
+        }
+        if (in.hip && in.K > 0 && gemm_rdna2_selected(in.rdna2_mode, in.rdna2_gfx103x, in.N))
+            add(p, GemmRoute::Rdna2Sgemm);
+        add(p, GemmRoute::CublasF16);
+    } else if (in.op == GemmOp::Bf16) {
+        if (in.hip) {
+            if (in.hip_wmma && in.hip_wmma_bf16 && in.ldx == 0 && in.T >= 16 &&
+                (in.beta == 0.0f || in.beta == 1.0f))
+                add(p, GemmRoute::HipWmmaBf16);
+            if (in.hip_f16_io) add(p, GemmRoute::HipF16IoBf16);
+            if (in.hip_hipblaslt) add(p, GemmRoute::HipHipBlasLtBf16);
+            if (in.ldx == 0 && in.K > 0 &&
+                gemm_rdna2_selected(in.rdna2_mode, in.rdna2_gfx103x, in.N))
+                add(p, GemmRoute::Rdna2Sgemm);
+        } else {
+            const int path = in.K > 0 ? gemm_bf16_path_for(in.cc, in.bf16_tc_env) : 0;
+            if (path == 1 && in.N > 1 && in.beta == 0.0f) add(p, GemmRoute::Bf16F16Copies);
+            if (path == 2 && in.pascal_path) add(p, GemmRoute::Bf16F32Copies);
+            if (in.x_f16) add(p, GemmRoute::Bf16UnpadX);
+            if (in.mxfp8_enabled && aligned && in.T >= 128 && in.N >= 128 && in.K >= 128 &&
+                (in.N & 15) == 0 && (in.K & 31) == 0)
+                add(p, GemmRoute::Mxfp8Bf16);
+        }
+        add(p, GemmRoute::CublasBf16);
+    } else {
+        if (in.hip && in.pad_env && in.hip_pf && in.T >= in.hip_pf_min_t && in.T >= 64 && in.N >= 512 &&
+            in.K % 32 == 0 && in.N * (in.K + 64) <= in.scratch_elems && in.hip_padded_available)
+            add(p, GemmRoute::NativeHipPadded);
+        if (in.ldx > 0 && in.ldx != in.K) {
+            if (in.hip && in.hip_padded_available && in.K > 0 && in.scratch_elems / in.K > 0)
+                add(p, GemmRoute::NativeHipPaddedStride);
+            add(p, GemmRoute::NativeUnpadX);
+            return p;
+        }
+        if (in.hip && in.beta == 0.0f && aligned && in.mmq_ready &&
+            gemm_mmq_shape_ok(in.K, in.T, in.scratch_elems))
+            add(p, GemmRoute::NativeMmq);
+        if (!in.hip && in.cc == 61 && aligned && in.sm61_mmq_ready &&
+            (in.beta == 0.0f || in.beta == 1.0f) && in.T >= 32 && in.N >= 64 &&
+            in.K >= 256 && (in.K & 255) == 0)
+            add(p, GemmRoute::NativeSm61Mmq);
+        if (!in.hip && in.ggml_type == 40 && aligned) add(p, GemmRoute::NativeNvFp4);
+        if (!in.hip && in.mxfp8_enabled && aligned && in.T >= 128 && in.N >= 128 && in.K >= 128 &&
+            (in.N & 15) == 0 && (in.K & 31) == 0 && in.N * in.K <= in.scratch_elems)
+            add(p, GemmRoute::NativeMxfp8);
+        if (in.N * in.K > in.scratch_elems) {
+            add(p, GemmRoute::NativeSliced);
+        } else if (in.side_scratch) {
+            add(p, GemmRoute::NativeSideDequant);
+        } else {
+            add(p, GemmRoute::NativeDequant);
+        }
+    }
+    return p;
+}
+
 /// STRATA_F16_RANGE: count what the gfx103x FP16 route converts on this device - the BF16 weights to FP16 (slot 0)
 /// and the FP16 GEMM outputs widened to FP32 (slot 1): the largest |value| and how many were beyond 65504 or not
 /// finite.  gemm_f16_range_read returns them (and resets when asked); false where the route does not exist (CUDA).
@@ -60,6 +303,11 @@ public:
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
 
+    /// Direct sm_61 Q8_0 DP4A GEMM for Hyper-Connection Down/Up (STRATA_HC_PREFILL_Q8_MMQ=1): reads BF16 (or FP16
+    /// when x_f16=true) activations X[T, K] and Q8_0 weight blocks W_q8[N, K] without BF16/FP32 expansion.
+    bool hc_q8_mmq(const uint16_t* X, const void* W_q8, float* Y, int64_t T, int64_t N, int64_t K,
+                   int64_t ldy = 0, bool x_f16 = false);
+
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
@@ -81,7 +329,11 @@ public:
 
 private:
     void* handle_ = nullptr;
+    void* handle_nows_ = nullptr;
     void* stream_ = nullptr;
+    void* ensure_handle_nows();
+    void f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                  float beta, bool from_native);
     uint16_t* scratch_ = nullptr;
     int64_t scratch_elems_ = 0;
     void* workspace_ = nullptr;
