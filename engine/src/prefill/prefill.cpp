@@ -5941,13 +5941,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!wn || !wd || !wu || !wi) return false;
                 // STRATA_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
+                bool hc_lazy = false;
                 if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
-                    wd_q8 = *wd; wu_q8 = *wu;
-                    wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
-                    wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
-                    if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                    wd_q8 = *wd; wu_q8 = *wu;   // the bf16 views are made lazily: the sm_61 Q8_0 MMQ (hc_q8_mmq) reads the int8 rows directly
                     wd = &wd_q8; wu = &wu_q8;
+                    hc_lazy = true;
                 }
+                auto hc_dequant = [&](core::WeightRef& w, int slot) -> bool {
+                    if (w.data) return true;
+                    w.data = core::NativeDense::hc_bf16_view(w, m.cs, slot, 0);
+                    if (!w.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
+                    return true;
+                };
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
                 const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
@@ -5995,6 +6000,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
 #endif
+                if (hc_lazy && !hdown) {
+                    if (T >= 32 && ldx == D && !m.xn16_lo && wd->hc_q8 && wd->ne0 == D && wd->ne1 == LR)
+                        hdown = m.gemm.hc_q8_mmq(m.xn16, wd->hc_q8, m.lo, T, LR, D, 0, xf16);
+                    if (!hdown && !hc_dequant(wd_q8, 0)) return false;
+                }
                 if (!hdown && wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
@@ -6082,8 +6092,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
                 uint16_t* const mixed_h_out = need_mixed_h ? m.mixed_h : nullptr;
                 bool upmixed = false;
+                bool hup_q8 = false;
+                if (hc_lazy) {
+                    if (T >= 32 && !m.lo16_lo && wu->hc_q8 && wu->ne0 == LR && wu->ne1 == D)
+                        hup_q8 = m.gemm.hc_q8_mmq(m.lo16, wu->hc_q8, m.gated, T, D, LR, 0, false);
+                    if (!hup_q8 && !hc_dequant(wu_q8, 1)) return false;
+                }
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
-                if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                if (!hup_q8 && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
                     if (checks > 0) {   // the default pair first, kept for the comparison
@@ -6115,7 +6131,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (!upmixed && !hup_q8 && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -6158,10 +6174,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo);
                 }
 
-                if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
-                    core::NativeDense::hc_bf16_release(m.cs, 0, 0);
-                    core::NativeDense::hc_bf16_release(m.cs, 1, 0);
-                }
+                if (wd_q8.data) core::NativeDense::hc_bf16_release(m.cs, 0, 0);   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
+                if (wu_q8.data) core::NativeDense::hc_bf16_release(m.cs, 1, 0);
 #ifdef STRATA_RTX30_CUDA
                 m.gemm.invalidate_x_cache();   // New HC step output (m.mixed_h / m.mixed_bf): never share across mixer vs FFN HC steps!
 #endif  // STRATA_RTX30_CUDA

@@ -17,6 +17,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#include "mmq_dense_sm61.cuh"
+#endif
 #if !defined(__HIPCC__)
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
@@ -1790,6 +1793,15 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    // Pascal sm_61, STRATA_DENSE_MMQ=1: native INT8 DP4A dense GEMM straight from the quantized blocks (no FP16 dequant)
+    if (strata::prefill::mmq_sm61::enabled() && (beta == 0.0f || beta == 1.0f) && current_cc() == 61 &&
+        strata::prefill::mmq_sm61::run(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta,
+                                       scratch_, scratch_elems_, (cudaStream_t) stream_)) {
+        if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        return;
+    }
+#endif
 #if !defined(__HIPCC__)
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
@@ -2269,6 +2281,24 @@ bool Gemm::w16_bf16_cached(const void* p1, const void* p2, const void* p3) const
     return has_one(p1) && has_one(p2) && has_one(p3);
 #else
     (void) p1; (void) p2; (void) p3;
+    return false;
+#endif
+}
+
+bool Gemm::hc_q8_mmq(const uint16_t* X, const void* W_q8, float* Y, int64_t T, int64_t N, int64_t K,
+                     int64_t ldy, bool x_f16) {
+#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+    if (W_q8 == nullptr || !strata::prefill::mmq_sm61::hc_q8_enabled() || current_cc() != 61) return false;
+    if (!strata::prefill::mmq_sm61::run(X, 8, W_q8, Y, T, N, K, ldy, 0.0f,
+                                        scratch_, scratch_elems_, (cudaStream_t) stream_, !x_f16))
+        return false;
+    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+    static std::atomic<bool> said_hc{false};
+    if (!said_hc.exchange(true))
+        std::fprintf(stderr, "prefill gemm: Pascal sm_61 HC Q8_0 DP4A MMQ active (STRATA_HC_PREFILL_Q8_MMQ=1)\n");
+    return true;
+#else
+    (void) X; (void) W_q8; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) x_f16;
     return false;
 #endif
 }
