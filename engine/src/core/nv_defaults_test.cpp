@@ -204,6 +204,7 @@ int main() {
         for (const char* k : {"STRATA_DENSE_MMQ", "STRATA_HC_PREFILL_Q8_MMQ", "STRATA_MMQ_SWPIPE", "STRATA_KQ_KQUANT_DP4A",
                               "STRATA_GR_DP4A_SM61", "STRATA_SKIP_DEAD_PCIE_WAIT", "STRATA_CVEC_VEC4"})
             CHECK(find(turbo, k) != nullptr && *find(turbo, k) == "1");
+        CHECK(find(turbo, "STRATA_SELECT_SIMT") != nullptr && *find(turbo, "STRATA_SELECT_SIMT") == "4");
         CHECK(find(turbo, "STRATA_Q8_SM60") == nullptr && find(turbo, "STRATA_ADAPT_OVERLAP") == nullptr);
         CHECK(find(nv_default_env(8, 6, false), "STRATA_MMQ_SWPIPE") == nullptr);   // sm_61 only
         CHECK(find(nv_default_env(6, 0, false), "STRATA_MMQ_SWPIPE") == nullptr);

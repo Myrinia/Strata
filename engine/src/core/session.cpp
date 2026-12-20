@@ -6,6 +6,7 @@
 #include "strata/core/progress.hpp"
 
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
@@ -390,6 +391,9 @@ void session_release(SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         QsaState& qs = s.qsa_states[s.qsa_ord0 + j];
         qsa_kv_host_release(qs);
+#if !defined(STRATA_GPU_METAL)
+        strata::kernels::qsa_select_release_idx_cache(qs.idx_pooled);   // before the pool's device memory goes
+#endif
         if (qs.owns_rope) {
             strata::kernels::rope_table_release(qs.cos_tab);
             qs.owns_rope = false;

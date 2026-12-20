@@ -1523,6 +1523,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
         cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
         cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+        strata::kernels::qsa_select_invalidate_idx_cache(st.idx_pooled, 0);
         return;
     }
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -1570,6 +1571,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     } else {
         cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
     }
+    strata::kernels::qsa_select_invalidate_idx_cache(st.idx_pooled, 0);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

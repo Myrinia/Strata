@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2981,6 +2982,329 @@ __global__ void __launch_bounds__(256, 1) block_scores_thread_kernel(const float
         }
     }
 }
+// Pascal GP102 (sm_61+) per-32-dim group INT8 DP4A tiled scorer (STRATA_SELECT_SIMT=4):
+// - Pre-quantizes q_idx and pooled per 32-dim group (4 scales across IDX_DIM=128) to protect ReLU-sum
+//   top-k ranking against outlier channels while achieving 4x global BW reduction, ~7 KB smem (2 CTAs/SM),
+//   and 4x peak compute (~45 TOPS IDP.4A.S8.S8 vs 11.3 TFLOPS FP32).
+__global__ void __launch_bounds__(256) quant_idx_g32_kernel(const float* __restrict__ src,
+                                                            int8_t* __restrict__ dst_q,
+                                                            float* __restrict__ dst_s,
+                                                            int64_t rows) {
+    const int warp = threadIdx.x >> 5;   // 0..7 -> 2 rows x 4 groups of 32 dims
+    const int lane = threadIdx.x & 31;
+    const int64_t row = (int64_t) blockIdx.x * 2 + (warp >> 2);
+    if (row >= rows) return;
+    const int g = warp & 3;
+    const int64_t off = row * IDX_DIM + g * 32 + lane;
+    const float v = __ldg(src + off);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, amax, s);
+        amax = o > amax ? o : amax;
+    }
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    dst_q[off] = (int8_t) q;
+    if (lane == 0) dst_s[row * 4 + g] = d;
+}
+
+// Vectorized variant (SPEC 6.1): 1 warp = 1 whole 128-dim row, float4 per lane, 8 lanes = one 32-dim group
+// (3 shuffles, width 8), one 32-bit store of 4 codes. Same arithmetic as quant_idx_g32_kernel (bit-identical
+// codes and scales). `src` must be 16-byte aligned (the launcher checks and otherwise uses the scalar kernel).
+__global__ void __launch_bounds__(256) quant_idx_g32_vec_kernel(const float* __restrict__ src,
+                                                                int8_t* __restrict__ dst_q,
+                                                                float* __restrict__ dst_s,
+                                                                int64_t rows) {
+    const int64_t row = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const float4 v = __ldg(reinterpret_cast<const float4*>(src + row * IDX_DIM) + lane);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int s = 4; s > 0; s >>= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, amax, s, 8);
+        amax = o > amax ? o : amax;
+    }
+    const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int q0 = __float2int_rn(v.x * inv_d), q1 = __float2int_rn(v.y * inv_d);
+    int q2 = __float2int_rn(v.z * inv_d), q3 = __float2int_rn(v.w * inv_d);
+    q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+    q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+    q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+    const uint32_t packed = (uint32_t) (q0 & 0xff) | ((uint32_t) (q1 & 0xff) << 8) | ((uint32_t) (q2 & 0xff) << 16) |
+                            ((uint32_t) (q3 & 0xff) << 24);
+    reinterpret_cast<uint32_t*>(dst_q + row * IDX_DIM)[lane] = packed;
+    if ((lane & 7) == 0) dst_s[row * 4 + (lane >> 3)] = amax * (1.0f / 127.0f);
+}
+
+inline void launch_quant_idx_g32(const float* src, int8_t* dq, float* ds, int64_t rows, cudaStream_t st) {
+    if (rows <= 0) return;
+    if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0)
+        quant_idx_g32_vec_kernel<<<(unsigned) ((rows + 7) / 8), 256, 0, st>>>(src, dq, ds, rows);
+    else
+        quant_idx_g32_kernel<<<(unsigned) ((rows + 1) / 2), 256, 0, st>>>(src, dq, ds, rows);
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_simt4_dp4a_kernel(const int8_t* __restrict__ k_q,
+                                                                         const float* __restrict__ k_s,
+                                                                         const int8_t* __restrict__ q_q,
+                                                                         const float* __restrict__ q_s,
+                                                                         const int32_t* __restrict__ steps,
+                                                                         int64_t nq, int64_t max_blocks,
+                                                                         int64_t reach,
+                                                                         float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    constexpr int QT = 16, NB = 128, ROWS = QT * IDX_HEADS;   // 64 rows x 128 blocks -> 4x8 outputs/thread
+    constexpr int QS = ROWS + 4, KS = NB + 4;
+    __shared__ __align__(16) int Qs[8][QS];
+    __shared__ __align__(16) int Ks[8][KS];
+    __shared__ float Qsc[ROWS];
+    __shared__ float Ksc[NB];
+
+    const int64_t q0 = (int64_t) blockIdx.y * QT;
+    const int64_t b0 = (int64_t) blockIdx.x * NB;
+    const int64_t qlast = (q0 + QT < nq ? q0 + QT : nq) - 1;
+    if (b0 >= steps[qlast * kStepCount + kStepNBid]) return;
+
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    float acc[4][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = 0.0f;
+
+#pragma unroll 1
+    for (int g = 0; g < 4; ++g) {
+        {
+            const int r = tid >> 2;
+            const int k8 = tid & 3;
+            int2 qv = make_int2(0, 0);
+            if (q0 + (r >> 2) < nq) {
+                qv = __ldg(reinterpret_cast<const int2*>(q_q + (q0 * IDX_HEADS + r) * IDX_DIM + g * 32 + k8 * 8));
+            }
+            Qs[k8 * 2 + 0][r] = qv.x;
+            Qs[k8 * 2 + 1][r] = qv.y;
+            if (tid < ROWS) {
+                Qsc[tid] = (q0 + (tid >> 2) < nq) ? __ldg(q_s + (q0 * IDX_HEADS + tid) * 4 + g) : 0.0f;
+            }
+        }
+        {
+            const int c = tid >> 1;
+            const int k16 = tid & 1;
+            int4 kv = make_int4(0, 0, 0, 0);
+            if (b0 + c < reach) {
+                kv = __ldg(reinterpret_cast<const int4*>(k_q + (b0 + c) * IDX_DIM + g * 32 + k16 * 16));
+            }
+            Ks[k16 * 4 + 0][c] = kv.x;
+            Ks[k16 * 4 + 1][c] = kv.y;
+            Ks[k16 * 4 + 2][c] = kv.z;
+            Ks[k16 * 4 + 3][c] = kv.w;
+            if (tid < NB) {
+                Ksc[tid] = (b0 + tid < reach) ? __ldg(k_s + (b0 + tid) * 4 + g) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        int iacc[4][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
+
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const int4 a4 = *reinterpret_cast<const int4*>(&Qs[k4][ty * 4]);
+            const int4 b4_0 = *reinterpret_cast<const int4*>(&Ks[k4][tx * 4]);
+            const int4 b4_1 = *reinterpret_cast<const int4*>(&Ks[k4][64 + tx * 4]);
+            const int qr[4] = {a4.x, a4.y, a4.z, a4.w};
+            const int kr[8] = {b4_0.x, b4_0.y, b4_0.z, b4_0.w, b4_1.x, b4_1.y, b4_1.z, b4_1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) iacc[i][j] = __dp4a(qr[i], kr[j], iacc[i][j]);
+        }
+
+        const float4 qs4 = *reinterpret_cast<const float4*>(&Qsc[ty * 4]);
+        const float qsc[4] = {qs4.x, qs4.y, qs4.z, qs4.w};
+        const float4 ks0 = *reinterpret_cast<const float4*>(&Ksc[tx * 4]);
+        const float4 ks1 = *reinterpret_cast<const float4*>(&Ksc[64 + tx * 4]);
+        const float ksc[8] = {ks0.x, ks0.y, ks0.z, ks0.w, ks1.x, ks1.y, ks1.z, ks1.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = fmaf(qsc[i] * ksc[j], float(iacc[i][j]), acc[i][j]);
+        __syncthreads();
+    }
+
+    const int64_t q = q0 + ty;
+    if (q >= nq) return;
+    const int64_t n_bid = steps[q * kStepCount + kStepNBid];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int64_t b = b0 + (j >> 2) * 64 + tx * 4 + (j & 3);
+        if (b >= n_bid || b >= max_blocks) continue;
+        float sc = 0.0f;
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float d = acc[h][j];
+            sc += d > 0.0f ? d : 0.0f;
+        }
+        out[q * max_blocks + b] = sc;
+    }
+#else
+    (void) k_q; (void) k_s; (void) q_q; (void) q_s; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+#endif
+}
+
+struct Simt4Scratch {
+    int8_t* q_q = nullptr;
+    float* q_s = nullptr;
+    int64_t q_cap = 0;
+    int8_t* k_q = nullptr;
+    float* k_s = nullptr;
+    int64_t k_cap = 0;
+    bool ensure(int64_t q_rows, int64_t k_rows, cudaStream_t st) {
+        if (q_rows > q_cap) {
+            if (q_q || q_s) (void) cudaStreamSynchronize(st);
+            if (q_q) { cudaFree(q_q); q_q = nullptr; }
+            if (q_s) { cudaFree(q_s); q_s = nullptr; }
+            q_cap = 0;
+            if (cudaMalloc(&q_q, (size_t) q_rows * IDX_DIM) != cudaSuccess ||
+                cudaMalloc(&q_s, (size_t) q_rows * 4 * sizeof(float)) != cudaSuccess) {
+                cudaGetLastError();
+                if (q_q) { cudaFree(q_q); q_q = nullptr; }
+                if (q_s) { cudaFree(q_s); q_s = nullptr; }
+                return false;
+            }
+            q_cap = q_rows;
+        }
+        if (k_rows > k_cap) {
+            // Geometric growth (x1.5, floor 2048, 1024-row granules): no free/malloc/sync on every new KV block.
+            constexpr int64_t kGran = 1024, kMaxRows = int64_t(1) << 26;
+            if (k_rows > kMaxRows) return false;
+            int64_t want = k_cap + k_cap / 2 > 2048 ? k_cap + k_cap / 2 : 2048;
+            if (want < k_rows) want = k_rows;
+            want = ((want + kGran - 1) / kGran) * kGran;
+            if (want > kMaxRows) want = k_rows;
+            if (k_q || k_s) (void) cudaStreamSynchronize(st);
+            if (k_q) { cudaFree(k_q); k_q = nullptr; }
+            if (k_s) { cudaFree(k_s); k_s = nullptr; }
+            k_cap = 0;
+            for (;;) {
+                if (cudaMalloc(&k_q, (size_t) want * IDX_DIM) == cudaSuccess &&
+                    cudaMalloc(&k_s, (size_t) want * 4 * sizeof(float)) == cudaSuccess) break;
+                cudaGetLastError();
+                if (k_q) { cudaFree(k_q); k_q = nullptr; }
+                if (k_s) { cudaFree(k_s); k_s = nullptr; }
+                if (want == k_rows) return false;
+                want = k_rows;   // over-provisioning did not fit: fall back to the exact size
+            }
+            k_cap = want;
+        }
+        return true;
+    }
+};
+
+// SPEC 6.1 incremental INT8 key index, one entry per KV pool (keyed by the `pooled` pointer: every QSA layer has its
+// own pool, a single shared scratch would be overwritten by the next layer).  Row = 128 B codes + 16 B scales = 144 B;
+// at 262,144 cells (R = 4 -> 65,536 rows) that is 9 MiB per layer, 90 MiB for 10 layers.  The device budget
+// (STRATA_SELECT_SIMT4_INCR_MB, default 64 MiB) is strict: what does not fit (or fails cudaMalloc) uses the shared
+// scratch with a full re-quantize.  STRATA_SELECT_SIMT4_INCR=0 disables reuse.  Reuse is only armed after the host
+// called qsa_select_invalidate_idx_cache() once (prefill does, at the first chunk of every prompt call), so a caller
+// that never signals new content (tests reusing a pointer with new data) always gets a full re-quantize.
+struct Simt4IdxEntry {
+    const float* key = nullptr;
+    int8_t* q = nullptr;
+    float* s = nullptr;
+    int64_t cap = 0, wm = 0, max_blocks = -1;   // wm: rows [0, wm) were quantized by the previous call
+    cudaStream_t st = nullptr;
+};
+struct Simt4IdxCache {
+    Simt4IdxEntry e[16];
+    size_t bytes = 0;
+    bool oom = false;
+};
+inline Simt4IdxCache* simt4_cache() { static Simt4IdxCache c[64]; return c; }
+inline std::mutex& simt4_mu() { static std::mutex m; return m; }
+inline std::atomic<bool>& simt4_armed() { static std::atomic<bool> a{false}; return a; }
+
+inline void simt4_entry_free(Simt4IdxCache& c, Simt4IdxEntry& e) {
+    if (e.q || e.s) {
+        if (cudaStreamSynchronize(e.st) != cudaSuccess) (void) cudaGetLastError();
+        if (e.q) cudaFree(e.q);
+        if (e.s) cudaFree(e.s);
+    }
+    c.bytes -= (size_t) e.cap * (IDX_DIM + 4 * sizeof(float));
+    e = Simt4IdxEntry{};
+}
+
+// Returns the pool's entry (buffers hold >= reach rows) and the first row to re-quantize, or nullptr (use scratch).
+inline Simt4IdxEntry* simt4_idx_acquire(int dev, const float* pooled, int64_t reach, int64_t max_blocks, cudaStream_t st,
+                                        int64_t& from) {
+    from = 0;
+    static const bool on = [] { const char* v = std::getenv("STRATA_SELECT_SIMT4_INCR"); return !(v && v[0] == '0'); }();
+    static const size_t budget = [] {
+        const char* v = std::getenv("STRATA_SELECT_SIMT4_INCR_MB");
+        long long mb = v ? std::atoll(v) : 64;
+        return (size_t) (mb < 0 ? 0 : (mb > 1024 ? 1024 : mb)) << 20;
+    }();
+    if (!on || !simt4_armed().load() || reach <= 0 || pooled == nullptr) return nullptr;
+    constexpr size_t kRow = IDX_DIM + 4 * sizeof(float);
+    std::lock_guard<std::mutex> lk(simt4_mu());
+    Simt4IdxCache& c = simt4_cache()[dev];
+    if (c.oom) return nullptr;
+    Simt4IdxEntry* e = nullptr;
+    Simt4IdxEntry* fr = nullptr;
+    for (Simt4IdxEntry& x : c.e) {
+        if (x.key == pooled) { e = &x; break; }
+        if (!x.key && !fr) fr = &x;
+    }
+    if (!e) {
+        if (!fr) return nullptr;
+        e = fr;
+        e->key = pooled;
+        e->max_blocks = max_blocks;
+        e->st = st;
+    }
+    if ((e->q || e->s) && e->st != st) {   // another stream: finish the old work, re-quantize everything
+        if (cudaStreamSynchronize(e->st) != cudaSuccess) (void) cudaGetLastError();
+        e->wm = 0;
+    }
+    if (e->max_blocks != max_blocks) { e->wm = 0; e->max_blocks = max_blocks; }   // shape change
+    if (reach > e->cap) {
+        const int64_t old_cap = e->cap;
+        simt4_entry_free(c, *e);
+        e->key = pooled;
+        e->max_blocks = max_blocks;
+        int64_t want = old_cap + old_cap / 2 > 2048 ? old_cap + old_cap / 2 : 2048;
+        if (want < reach) want = reach;
+        want = ((want + 1023) / 1024) * 1024;
+        if (c.bytes + (size_t) want * kRow > budget) want = reach;
+        if (c.bytes + (size_t) want * kRow > budget) { *e = Simt4IdxEntry{}; return nullptr; }
+        if (cudaMalloc(&e->q, (size_t) want * IDX_DIM) != cudaSuccess ||
+            cudaMalloc(&e->s, (size_t) want * 4 * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();   // never leave a sticky/non-sticky OOM behind
+            if (e->q) cudaFree(e->q);
+            if (e->s) cudaFree(e->s);
+            *e = Simt4IdxEntry{};
+            c.oom = true;
+            return nullptr;
+        }
+        e->cap = want;
+        c.bytes += (size_t) want * kRow;
+        e->wm = 0;
+    }
+    e->st = st;
+    // rows [0, from) are reused: only when the pool did not shrink; the last two blocks (partial tail, a rolled-back
+    // or still-filling block) are always re-quantized
+    from = (e->wm > 0 && reach >= e->wm) ? (e->wm > 2 ? e->wm - 2 : 0) : 0;
+    e->wm = reach;
+    return e;
+}
 #endif
 
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
@@ -3668,6 +3992,43 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
 #endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
 }  // namespace
 
+void qsa_select_invalidate_idx_cache(const float* pooled, int64_t first_block) {
+#if !defined(__HIPCC__)
+    simt4_armed().store(true);
+    const int64_t clamped = first_block > 0 ? (first_block - 1) : 0;
+    std::lock_guard<std::mutex> lk(simt4_mu());
+    for (int d = 0; d < 64; ++d)
+        for (Simt4IdxEntry& e : simt4_cache()[d].e)
+            if (e.key && (!pooled || e.key == pooled)) e.wm = std::min(e.wm, clamped);
+#else
+    (void) pooled; (void) first_block;
+#endif
+}
+
+void qsa_select_release_idx_cache(const float* pooled) {
+#if !defined(__HIPCC__)
+    if (pooled == nullptr) return;
+    std::lock_guard<std::mutex> lk(simt4_mu());
+    int cur = 0;
+    const bool have_cur = cudaGetDevice(&cur) == cudaSuccess;
+    if (!have_cur) (void) cudaGetLastError();
+    for (int d = 0; d < 64; ++d) {
+        Simt4IdxCache& c = simt4_cache()[d];
+        for (Simt4IdxEntry& e : c.e) {
+            if (e.key != pooled) continue;
+            const bool freed = e.q || e.s;
+            if (freed && have_cur && d != cur) (void) cudaSetDevice(d);
+            simt4_entry_free(c, e);   // syncs its stream, cudaFree, c.bytes -= cap rows, resets the slot
+            if (freed && have_cur && d != cur) (void) cudaSetDevice(cur);
+            if (freed) c.oom = false;   // a transient OOM must not disable caching for good
+        }
+    }
+    (void) cudaGetLastError();
+#else
+    (void) pooled;
+#endif
+}
+
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream) {
@@ -4168,10 +4529,46 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             // STRATA_SELECT_SIMT=2: block_scores_simt2_kernel (the same bits as =1, larger tiles)
             static const int simt = [] {
                 const char* v = std::getenv("STRATA_SELECT_SIMT");
-                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : v[0] == '4' ? 4 : 0;
             }();
             if (!simt) return false;
             const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+            if (simt == 4 && dev_cc_val >= 61) {   // GP102 sm_61+ per-32-dim INT8 DP4A scorer (STRATA_SELECT_SIMT=4)
+                static Simt4Scratch s_simt4[64];
+                int adev4 = 0;
+                const cudaStream_t st = (cudaStream_t) stream;
+                const dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 15) / 16));
+                if (grid.y <= 65535 && cudaGetDevice(&adev4) == cudaSuccess && adev4 >= 0 && adev4 < 64 &&
+                    s_simt4[adev4].ensure(nq * IDX_HEADS, 0, st)) {
+                    int64_t from = 0;
+                    Simt4IdxEntry* ent = simt4_idx_acquire(adev4, pooled, reach, max_blocks, st, from);
+                    if (ent || s_simt4[adev4].ensure(0, reach, st)) {
+                        int8_t* const kq = ent ? ent->q : s_simt4[adev4].k_q;
+                        float* const ks = ent ? ent->s : s_simt4[adev4].k_s;
+                        static std::atomic<bool> said_dp4a{false};
+                        if (!said_dp4a.exchange(true))
+                            std::fprintf(stderr, "qsa select: Pascal sm_61 per-32-dim INT8 DP4A tiled scorer active (STRATA_SELECT_SIMT=4)\n");
+                        launch_quant_idx_g32(q_idx, s_simt4[adev4].q_q, s_simt4[adev4].q_s, nq * IDX_HEADS, st);
+                        launch_quant_idx_g32(pooled + from * IDX_DIM, kq + from * IDX_DIM, ks + from * 4, reach - from, st);
+                        block_scores_simt4_dp4a_kernel<<<grid, 256, 0, st>>>(kq, ks, s_simt4[adev4].q_q, s_simt4[adev4].q_s,
+                                                                             steps, nq, max_blocks, reach, scores);
+                        block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+                        const cudaError_t e = cudaGetLastError();
+                        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (simt4-dp4a): %s\n", cudaGetErrorString(e)); std::exit(1); }
+                        return true;
+                    }
+                }
+            }
+            if (simt == 4) {   // scratch allocation failed / pre-sm_61 / grid.y over the limit: the FP32 simt2 scorer
+                const dim3 grid2((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
+                if (grid2.y > 65535) return false;
+                block_scores_simt2_kernel<32, 128><<<grid2, 256, 0, (cudaStream_t) stream>>>(pooled, q_idx, steps, nq,
+                                                                                           max_blocks, reach, scores);
+                block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+                const cudaError_t e = cudaGetLastError();
+                if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (simt4-fallback): %s\n", cudaGetErrorString(e)); std::exit(1); }
+                return true;
+            }
             if (simt == 2) {
                 // STRATA_SIMT2_TILE=2: 64 x 64 tiles (measured slower: 400K 3.00 vs 2.82 ms)
                 static const int tile = [] { const char* v = std::getenv("STRATA_SIMT2_TILE"); return v ? std::atoi(v) : 1; }();

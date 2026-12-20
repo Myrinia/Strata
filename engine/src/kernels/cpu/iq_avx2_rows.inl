@@ -532,9 +532,161 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
     }
 }
 
+// ---- opt-in decode-once rows for the main engine (STRATA_CPU_DECODE_ONCE=1, off when unset), T >= 5 tokens (verify windows).
+// A weight block is decoded ONCE into a small L1 stack buffer (8 x {grid, sign, scale}, 768 B); every token then runs against it in
+// strips of 4 tokens (4 integer accumulators, no YMM spill), so the block is read from DDR4/L3 and decoded once however many tokens
+// there are (the T>=5 default re-reads it per group of 4).  The float order is row_dot's non-EX order exactly: integer sums per
+// 256-block (exact, order-free), dx = f16(d) * K, accf = fma(dx * y.d, cvt(sum), accf), hsum8 at the end - bit-identical.
+// Not for IQ2_XS (17: its own decode) or IQ1_M (29); EX rows keep their paths.
+inline bool cpu_decode_once_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_CPU_DECODE_ONCE");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    return on;
+}
+
+constexpr int kOnceTokens = 16;
+
+template <int S> STRATA_ROWS_FN
+inline void once_strip(const __m256i* g, const __m256i* sg, const __m256i* sc, int i, const block_q8_K* const* y,
+                       float dx, __m256* accf) {
+    __m256i a[S];
+    for (int t = 0; t < S; ++t) a[t] = _mm256_setzero_si256();
+    for (int k = 0; k < 8; ++k)
+        for (int t = 0; t < S; ++t) {
+            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * k));
+            a[t] = madd_add(a[t], _mm256_maddubs_epi16(g[k], _mm256_sign_epi8(yv, sg[k])), sc[k]);
+        }
+    for (int t = 0; t < S; ++t)
+        accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(a[t]), accf[t]);
+}
+
+// one row against T <= kOnceTokens tokens
+template <int TY> STRATA_ROWS_FN
+inline void row_dot_once(const uint8_t* row, int nblocks, const block_q8_K* const* y, int T, float* res) {
+    const int pf = prefetch_distance();
+    __m256 accf[kOnceTokens];
+    for (int t = 0; t < T; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
+        rows_ahead(blk, pf);
+        __m256i g[8], sg[8], sc[8];
+        for (int j = 0; j < 4; ++j)
+            for (int half = 0; half < 2; ++half) Fmt32<TY>::decode(blk, j, half, g[2 * j + half], sg[2 * j + half], sc[2 * j + half]);
+        const float dx = h2f(u16(blk)) * Fmt32<TY>::K;
+        for (int t0 = 0; t0 < T; t0 += 4) {
+            switch (T - t0 < 4 ? T - t0 : 4) {
+                case 1: once_strip<1>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+                case 2: once_strip<2>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+                case 3: once_strip<3>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+                default: once_strip<4>(g, sg, sc, i, y + t0, dx, accf + t0); break;
+            }
+        }
+    }
+    for (int t = 0; t < T; ++t) res[t] = hsum8(accf[t]);
+}
+
+template <int TY> STRATA_ROWS_FN
+void dot_rows_once(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < T; t0 += kOnceTokens) {
+        const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
+        const block_q8_K* y[kOnceTokens];
+        for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
+        float res[kOnceTokens];
+        for (int r = r0; r < r1; ++r) {
+            row_dot_once<TY>(w + (size_t) r * row_bytes, nb, y, tt, res);
+            for (int t = 0; t < tt; ++t) out[t0 + t][r] = res[t];
+        }
+    }
+}
+
+// Gate+Up strip: one yv load feeds both rows' accumulators (S <= 2: 2 x S integer accumulators stay in YMM regs).  Per token the
+// integer sums and the fma chain are exactly once_strip's for each row, so gate and up are bit-identical to separate row_dot_once.
+template <int S> STRATA_ROWS_FN
+inline void once_strip_gu(const __m256i* gg, const __m256i* gsg, const __m256i* gsc, const __m256i* ug, const __m256i* usg,
+                          const __m256i* usc, int i, const block_q8_K* const* y, float dxg, float dxu, __m256* accg,
+                          __m256* accu) {
+    __m256i ag[S], au[S];
+    for (int t = 0; t < S; ++t) ag[t] = au[t] = _mm256_setzero_si256();
+    for (int k = 0; k < 8; ++k)
+        for (int t = 0; t < S; ++t) {
+            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * k));
+            ag[t] = madd_add(ag[t], _mm256_maddubs_epi16(gg[k], _mm256_sign_epi8(yv, gsg[k])), gsc[k]);
+            au[t] = madd_add(au[t], _mm256_maddubs_epi16(ug[k], _mm256_sign_epi8(yv, usg[k])), usc[k]);
+        }
+    for (int t = 0; t < S; ++t) {
+        const float yd = y[t][i].d;
+        accg[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxg * yd), _mm256_cvtepi32_ps(ag[t]), accg[t]);
+        accu[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxu * yd), _mm256_cvtepi32_ps(au[t]), accu[t]);
+    }
+}
+
+// Gate row and Up row against T <= MAXT tokens in ONE block loop: block i of both is decoded, then the activations' block i
+// (T x 292 B, hot in L1d) serves both - y is streamed once per row pair instead of twice.  MAXT = 8 halves the accumulator stack.
+template <int TY, int MAXT> STRATA_ROWS_FN
+inline void gu_row_dot_once(const uint8_t* grow, const uint8_t* urow, int nblocks, const block_q8_K* const* y, int T,
+                            float* gres, float* ures) {
+    const int pf = prefetch_distance();
+    __m256 accg[MAXT], accu[MAXT];
+    for (int t = 0; t < T; ++t) accg[t] = accu[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* gb = grow + (size_t) i * Fmt32<TY>::bytes;
+        const uint8_t* ub = urow + (size_t) i * Fmt32<TY>::bytes;
+        rows_ahead(gb, pf);
+        rows_ahead(ub, pf);
+        __m256i gg[8], gsg[8], gsc[8], ug[8], usg[8], usc[8];
+        for (int j = 0; j < 4; ++j)
+            for (int half = 0; half < 2; ++half) {
+                Fmt32<TY>::decode(gb, j, half, gg[2 * j + half], gsg[2 * j + half], gsc[2 * j + half]);
+                Fmt32<TY>::decode(ub, j, half, ug[2 * j + half], usg[2 * j + half], usc[2 * j + half]);
+            }
+        const float dxg = h2f(u16(gb)) * Fmt32<TY>::K;
+        const float dxu = h2f(u16(ub)) * Fmt32<TY>::K;
+        int t0 = 0;
+        for (; t0 + 2 <= T; t0 += 2)
+            once_strip_gu<2>(gg, gsg, gsc, ug, usg, usc, i, y + t0, dxg, dxu, accg + t0, accu + t0);
+        if (t0 < T) once_strip_gu<1>(gg, gsg, gsc, ug, usg, usc, i, y + t0, dxg, dxu, accg + t0, accu + t0);
+    }
+    for (int t = 0; t < T; ++t) {
+        gres[t] = hsum8(accg[t]);
+        ures[t] = hsum8(accu[t]);
+    }
+}
+
+template <int TY, int MAXT> STRATA_ROWS_FN
+void gu_rows_once_n(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const block_q8_K* const* y, int tt,
+                    float* const* ff, int r0, int r1) {
+    float g[MAXT], u[MAXT];
+    for (int r = r0; r < r1; ++r) {
+        gu_row_dot_once<TY, MAXT>(blob + (size_t) r * gu_row, blob + up_off + (size_t) r * gu_row, nb, y, tt, g, u);
+        for (int t = 0; t < tt; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    }
+}
+
+template <int TY> STRATA_ROWS_FN
+void gu_rows_once(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int T, float* const* ff,
+                  int r0, int r1) {
+    const int nb = n / QK_K;
+    for (int t0 = 0; t0 < T; t0 += kOnceTokens) {
+        const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
+        const block_q8_K* y[kOnceTokens];
+        for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
+        if (tt <= 8) gu_rows_once_n<TY, 8>(blob, gu_row, up_off, nb, y, tt, ff + t0, r0, r1);
+        else gu_rows_once_n<TY, kOnceTokens>(blob, gu_row, up_off, nb, y, tt, ff + t0, r0, r1);
+    }
+}
+
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if constexpr (!EX && TY != 17 && TY != 29) {
+        if (nt >= 5 && cpu_decode_once_enabled()) {
+            gu_rows_once<TY>(blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+            return;
+        }
+    }
     switch (nt) {
         case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -554,6 +706,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
             if constexpr (TY == 29) dot_rows_wide_iq1m(w, row_bytes, n, act, nt, out, r0, r1);
             else dot_rows_wide<TY>(w, row_bytes, n, act, nt, out, r0, r1);
+            return;
+        }
+    }
+    if constexpr (!EX && TY != 17 && TY != 29) {
+        if (nt >= 5 && cpu_decode_once_enabled()) {
+            dot_rows_once<TY>(w, row_bytes, n, act, nt, out, r0, r1);
             return;
         }
     }

@@ -208,6 +208,15 @@ bool qsa_ward_state_assign(int max_ctx, void* base, QsaWardState& out);
 void qsa_ward_state_reset(const QsaWardState& st, void* stream);
 void qsa_ward_cluster_range(const float* ix_pooled, int n_blocks_completed, const QsaWardState& st, void* stream);
 void qsa_ward_cluster_dev_step(const float* ix_pooled, const int32_t* d_step, const QsaWardState& st, void* stream);
+/// Drop the incremental INT8 key index of `pooled` (nullptr: all pools) used by STRATA_SELECT_SIMT=4 - call when the pool's
+/// blocks may have been rewritten below the previous reach (first chunk of every prefill call, KV clear, rollback).  The
+/// first call also arms index reuse; STRATA_SELECT_SIMT4_INCR=0 disables reuse, _INCR_MB caps its VRAM.  `first_block`: the
+/// first pool block that may have been rewritten (cached rows below first_block - 1 stay valid; 0: everything is dropped).
+void qsa_select_invalidate_idx_cache(const float* pooled = nullptr, int64_t first_block = 0);
+
+/// Free the cached INT8 index of `pooled` (call before its device memory is freed or reused); nullptr: no-op.
+void qsa_select_release_idx_cache(const float* pooled);
+
 bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled, const float* dead,
                                const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
