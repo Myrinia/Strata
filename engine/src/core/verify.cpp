@@ -4455,6 +4455,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+            // STRATA_SKIP_DEAD_PCIE_WAIT=1 (sm_61 table): at --pcie-frac 0 the PCIe share is always empty, so its flag wait and launch are dead
+            static const bool skip_dead_pcie_env = [] {
+                const char* v = std::getenv("STRATA_SKIP_DEAD_PCIE_WAIT");
+                const bool yes = v != nullptr && v[0] == '1' && v[1] == '\0';
+                if (yes) std::fprintf(stderr, "strata verify: skipping dead PCIe m_flagB wait + empty p_ptr2 when --pcie-frac 0 (STRATA_SKIP_DEAD_PCIE_WAIT=1)\n");
+                return yes;
+            }();
+            if (!(skip_dead_pcie_env && no_pcie_share_ && m_bal_ == nullptr && !prof_on_)) {
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
 #ifdef STRATA_WITH_LOOP
@@ -4475,6 +4483,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
             grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
+            }
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
                 // BW-5: the wait for the CPU's rows starts here: pull the next layer's dense weights into L2 meanwhile (the join

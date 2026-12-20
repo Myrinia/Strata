@@ -46,6 +46,8 @@ int main() {
     unset("STRATA_SM80_PERF");
     unset("STRATA_SM70_PERF");
     unset("STRATA_SM60_PERF");
+    unset("STRATA_SM61_PERF");
+    unset("STRATA_SM61_TURBO");
     unset("STRATA_EMULATE_CC");
     unset("STRATA_Q4_OPT");
     const bool q4 = strata::core::q4_opt_enabled();
@@ -184,13 +186,36 @@ int main() {
         CHECK(nv_default_env(7, 0, false).size() == 21);
         unset("STRATA_SM70_PERF");
     }
+    // sm_61: the dead-PCIe-wait skip is a table default; STRATA_SM61_TURBO=1 adds the proven turbo set (env still wins).
+    {
+        unset("STRATA_SM61_PERF"); unset("STRATA_SM61_TURBO");
+        const auto base = nv_default_env(6, 1, false);
+        CHECK(find(base, "STRATA_SKIP_DEAD_PCIE_WAIT") != nullptr && *find(base, "STRATA_SKIP_DEAD_PCIE_WAIT") == "1");
+        for (const char* k : {"STRATA_ADAPT_OVERLAP", "STRATA_Q8_SM60", "STRATA_MTP_Q8_SM60", "STRATA_VERIFY_DEVICE_HITS", "STRATA_ATTN_V3",
+                              "STRATA_VERIFY_QDEDUP", "STRATA_CVEC_VEC4", "STRATA_MMQ_SWPIPE"})
+            CHECK(find(base, k) == nullptr);   // never in the sm_61 table (the last two: turbo only)
+        CHECK(find(base, "STRATA_QFUSE") != nullptr && *find(base, "STRATA_QFUSE") == "1");
+        CHECK(nv_default_env(6, 1, true).empty());
+        put("STRATA_SM61_PERF", "0");
+        CHECK(nv_default_env(6, 1, false).empty());
+        unset("STRATA_SM61_PERF");
+        put("STRATA_SM61_TURBO", "1");
+        const auto turbo = nv_default_env(6, 1, false);
+        for (const char* k : {"STRATA_DENSE_MMQ", "STRATA_HC_PREFILL_Q8_MMQ", "STRATA_MMQ_SWPIPE", "STRATA_KQ_KQUANT_DP4A",
+                              "STRATA_GR_DP4A_SM61", "STRATA_SKIP_DEAD_PCIE_WAIT", "STRATA_CVEC_VEC4"})
+            CHECK(find(turbo, k) != nullptr && *find(turbo, k) == "1");
+        CHECK(find(turbo, "STRATA_Q8_SM60") == nullptr && find(turbo, "STRATA_ADAPT_OVERLAP") == nullptr);
+        CHECK(find(nv_default_env(8, 6, false), "STRATA_MMQ_SWPIPE") == nullptr);   // sm_61 only
+        CHECK(find(nv_default_env(6, 0, false), "STRATA_MMQ_SWPIPE") == nullptr);
+        unset("STRATA_SM61_TURBO");
+    }
     // #6747: every architecture's default table against the window limits of the build.  STRATA_GDN_SPLIT=1 (the sm_70 table) holds
     // kVerifyMaxT rows and has no batched commit; the 8-row build's default lookup window is 12.  The pair ended the V100 engine on the first
     // request ("gdn_step_norm_multi: invalid arguments").  For every raw compute capability, card size, STRATA_DEFAULTS and build width,
     // the settled configuration (table + lookup default + gdn_split_window_fix) must not pair the split with a wider window.
     {
         CHECK(find(nv_default_env(7, 0, false), "STRATA_GDN_SPLIT") != nullptr);       // the case this is about: sm_70 sets it
-        unset("STRATA_SM70_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM60_PERF");
+        unset("STRATA_SM70_PERF"); unset("STRATA_SM80_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM90_PERF"); unset("STRATA_SM100_PERF"); unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM60_PERF"); unset("STRATA_SM61_PERF"); unset("STRATA_SM61_TURBO");
         const int ccs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 5}, {8, 0}, {8, 6}, {8, 9}, {9, 0}, {10, 0}, {12, 0}, {12, 1}};
         const uint64_t vrams[] = {0, 8ull << 30, 12ull << 30, 16ull << 30, 24ull << 30, 32ull << 30};
         int cases = 0, splits = 0;

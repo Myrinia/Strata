@@ -2207,8 +2207,17 @@ st_begin(layer, 5, stream);
             gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
             if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
         } else if (layer == g.n_layers - 1) {
-            gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);   // materialise R for the head
-            if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
+            static const bool cvec_vec4_fuse = [] {
+                const char* v = std::getenv("STRATA_CVEC_VEC4");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            if (cvec_vec4_fuse && steer) {
+                strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2, g.hc,
+                                            true, stream);
+            } else {
+                gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);   // materialise R for the head
+                if (steer) strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false, stream);
+            }
         } else if (steer) {
             // the write the next layer's fused read would have folded, then the vector
             strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2, g.hc,
