@@ -1140,9 +1140,11 @@ down_iq4_kernel_dp4a(const unsigned long long* __restrict__ grp_ptr,
 
 // sm_61 native DP4A Q4_K (12) expert down projection (NCM=8, 16B-aligned 144B blocks, min via block_q8_1::ds.y).
 // Target <= 72 regs, 0 spills, >= 3 CTAs/SM (smem 4.5 KB @ n_ff=512, 18.0 KB @ n_ff=2048 <= 30,720 B).
-template<int NC, int NCM>
-__device__ __forceinline__ void eval_q4k_row_dp4a(const uint8_t* row, const uint4* sx_u4, const __half2* ds_h,
-                                                  int nb32, int nu, std::size_t col_u4, int li, float (&out_acc)[NCM]) {
+template<int NC>
+__device__ __forceinline__ void eval_q4k_row_dp4a_store(const uint8_t* row, const uint4* sx_u4, const __half2* ds_h,
+                                                        int nb32, int nu, std::size_t col_u4, int li,
+                                                        const int32_t* ent_dst, int c0, int r, int64_t n_embd,
+                                                        bool live, float* out) {
     float acc[NC];
 #pragma unroll
     for (int j = 0; j < NC; ++j) acc[j] = 0.0f;
@@ -1150,23 +1152,16 @@ __device__ __forceinline__ void eval_q4k_row_dp4a(const uint8_t* row, const uint
     for (int lu = li; lu < nu; lu += TPR) {
         const int lb = lu >> 2, q = lu & 3;
         const uint8_t* blk = row + std::size_t(lb) * 144;
-        // takes_down enforces n_ff % 256 == 0, d_row % 16 == 0, down_off % 16 == 0; 144 % 16 == 0 -> blk is 16B-aligned.
-        const int4 hd = __ldg(reinterpret_cast<const int4*>(blk));
         uint32_t qs[8];
         load32_a16(blk + 16 + 32 * q, qs);
         const int lb32a = 8 * lb + 2 * q, lb32b = lb32a + 1;
-        const uint32_t sc3[3] = {uint32_t(hd.y), uint32_t(hd.z), uint32_t(hd.w)};
-        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hd.x));
-        int sca, ma;
-        scale_min(sc3, 2 * q, sca, ma);
-        const float da = dm.x * float(sca), mma = dm.y * float(ma);
-
-        // Unpack low nibbles [0..15] once before columns loop (codes fit in positive signed int8).
         {
-            const uint32_t w0 = qs[0] & 0x0F0F0F0Fu, w1 = qs[1] & 0x0F0F0F0Fu;
-            const uint32_t w2 = qs[2] & 0x0F0F0F0Fu, w3 = qs[3] & 0x0F0F0F0Fu;
-            const uint32_t w4 = qs[4] & 0x0F0F0F0Fu, w5 = qs[5] & 0x0F0F0F0Fu;
-            const uint32_t w6 = qs[6] & 0x0F0F0F0Fu, w7 = qs[7] & 0x0F0F0F0Fu;
+            const int4 hd = __ldg(reinterpret_cast<const int4*>(blk));
+            const uint32_t sc3[3] = {uint32_t(hd.y), uint32_t(hd.z), uint32_t(hd.w)};
+            const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hd.x));
+            int sca, ma;
+            scale_min(sc3, 2 * q, sca, ma);
+            const float da = dm.x * float(sca), mma = dm.y * float(ma);
             const int ua0 = b32_dp4a_swz_u4(lb32a, 0), ua1 = b32_dp4a_swz_u4(lb32a, 1);
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
@@ -1174,23 +1169,24 @@ __device__ __forceinline__ void eval_q4k_row_dp4a(const uint8_t* row, const uint
                 int sv = 0;
                 {
                     const uint4 x0 = col_p[ua0];
-                    sv = dp4a_s8(w0, x0.x, sv); sv = dp4a_s8(w1, x0.y, sv);
-                    sv = dp4a_s8(w2, x0.z, sv); sv = dp4a_s8(w3, x0.w, sv);
+                    sv = dp4a_s8(qs[0] & 0x0F0F0F0Fu, x0.x, sv); sv = dp4a_s8(qs[1] & 0x0F0F0F0Fu, x0.y, sv);
+                    sv = dp4a_s8(qs[2] & 0x0F0F0F0Fu, x0.z, sv); sv = dp4a_s8(qs[3] & 0x0F0F0F0Fu, x0.w, sv);
                 }
                 {
                     const uint4 x1 = col_p[ua1];
-                    sv = dp4a_s8(w4, x1.x, sv); sv = dp4a_s8(w5, x1.y, sv);
-                    sv = dp4a_s8(w6, x1.z, sv); sv = dp4a_s8(w7, x1.w, sv);
+                    sv = dp4a_s8(qs[4] & 0x0F0F0F0Fu, x1.x, sv); sv = dp4a_s8(qs[5] & 0x0F0F0F0Fu, x1.y, sv);
+                    sv = dp4a_s8(qs[6] & 0x0F0F0F0Fu, x1.z, sv); sv = dp4a_s8(qs[7] & 0x0F0F0F0Fu, x1.w, sv);
                 }
                 const float2 ds = __half22float2(ds_h[j * nb32 + lb32a]);
                 acc[j] = fmaf(da * ds.x, float(sv), fmaf(-mma, ds.y, acc[j]));
             }
         }
-
-        // Unpack high nibbles [0..15] in-place into qs[] once before columns loop (saves 8 live regs).
+        const int4 hd2 = __ldg(reinterpret_cast<const int4*>(blk));
+        const uint32_t sc3b[3] = {uint32_t(hd2.y), uint32_t(hd2.z), uint32_t(hd2.w)};
+        const float2 dm2 = __half22float2(*reinterpret_cast<const __half2*>(&hd2.x));
         int scb, mb;
-        scale_min(sc3, 2 * q + 1, scb, mb);
-        const float db = dm.x * float(scb), mmb = dm.y * float(mb);
+        scale_min(sc3b, 2 * q + 1, scb, mb);
+        const float db = dm2.x * float(scb), mmb = dm2.y * float(mb);
 #pragma unroll
         for (int k = 0; k < 8; ++k) qs[k] = (qs[k] >> 4) & 0x0F0F0F0Fu;
         const int ub0 = b32_dp4a_swz_u4(lb32b, 0), ub1 = b32_dp4a_swz_u4(lb32b, 1);
@@ -1217,12 +1213,12 @@ __device__ __forceinline__ void eval_q4k_row_dp4a(const uint8_t* row, const uint
         float v = acc[j];
 #pragma unroll
         for (int o = TPR / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, TPR);
-        out_acc[j] = v;
+        if (li == 0 && live) out[std::size_t(ent_dst[c0 + j]) * n_embd + r] = v;
     }
 }
 
 template<int TD, int NCM = NCM_DP4A>
-__global__ void __launch_bounds__(THREADS, 2)
+__global__ void __launch_bounds__(THREADS, 3)
 down_kq_kernel_dp4a(const unsigned long long* __restrict__ grp_ptr,
                     const int32_t* __restrict__ grp_start,
                     const int32_t* __restrict__ n_groups,
@@ -1230,7 +1226,7 @@ down_kq_kernel_dp4a(const unsigned long long* __restrict__ grp_ptr,
                     const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                     float* __restrict__ out) {
     static_assert(TD == 12, "down_kq_kernel_dp4a currently implements Q4_K (12)");
-    constexpr int RPP = THREADS / TPR;   // 32 rows per pass, 2 passes = DRB_KQ = 64 rows
+    constexpr int RPP = THREADS / TPR;
     extern __shared__ uint4 kqe_dq4k_smem[];
 
     const int ng = *n_groups;
@@ -1265,15 +1261,9 @@ down_kq_kernel_dp4a(const unsigned long long* __restrict__ grp_ptr,
                 const int r = int(blockIdx.x) * DRB_KQ + p * RPP + rl;
                 const bool live = r < nrow;
                 const uint8_t* row = blob + std::size_t(live ? r : 0) * L.d_row;
-                float res[NCM];
                 auto run_eval = [&](auto ntc) {
                     constexpr int NC = decltype(ntc)::value;
-                    eval_q4k_row_dp4a<NC, NCM>(row, sx_u4, ds_h, nb32, nu, col_u4, li, res);
-                    if (li == 0 && live) {
-#pragma unroll
-                        for (int j = 0; j < NC; ++j)
-                            out[std::size_t(ent_dst[c0 + j]) * L.n_embd + r] = res[j];
-                    }
+                    eval_q4k_row_dp4a_store<NC>(row, sx_u4, ds_h, nb32, nu, col_u4, li, ent_dst, c0, r, L.n_embd, live, out);
                 };
                 switch (cn) {
                     case 1: run_eval(std::integral_constant<int, 1>{}); break;

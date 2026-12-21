@@ -358,8 +358,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (const char* tv = std::getenv("STRATA_SM61_TURBO"); tv != nullptr && tv[0] == '1' && tv[1] == '\0') {
             static const char* const turbo[][2] = {
                 {"STRATA_DENSE_MMQ", "1"}, {"STRATA_HC_PREFILL_Q8_MMQ", "1"}, {"STRATA_MMQ_SWPIPE", "1"},
-                {"STRATA_KQ_KQUANT_DP4A", "1"}, {"STRATA_GR_DP4A_SM61", "1"}, {"STRATA_CVEC_VEC4", "1"},
-                {"STRATA_SELECT_SIMT", "4"},
+                {"STRATA_KQ_KQUANT_DP4A", "1"}, {"STRATA_GR_DP4A_SM61", "1"}, {"STRATA_QSA_INT8_DP4A", "1"},
+                {"STRATA_QSA_DECODE_DP4A", "1"}, {"STRATA_CVEC_VEC4", "1"}, {"STRATA_SELECT_SIMT", "4"},
             };
             for (const auto& kv : turbo) {
                 bool have = false;
