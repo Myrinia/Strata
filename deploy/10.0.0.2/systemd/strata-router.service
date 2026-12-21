@@ -1,0 +1,16 @@
+[Unit]
+Description=Strata Auto-Swap OpenAI Router (Qwen4-35B <-> Mistral 5 Nano)
+After=network-online.target strata-qwen4.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/mnt/models/strata-data
+Environment=STRATA_IDLE_RETURN_SEC=1200
+Environment=STRATA_PROXY_TIMEOUT_SEC=900
+ExecStart=/usr/bin/python3 /mnt/models/strata-data/strata_router.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

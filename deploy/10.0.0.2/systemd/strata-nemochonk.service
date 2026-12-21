@@ -1,0 +1,16 @@
+[Unit]
+Description=Strata Mistral 5 Nano (NemoChonk 95B-A7B) sm_61 On-Demand Server
+After=network-online.target nvidia-powerlimit.service
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/mnt/models/gguf/nemochonk-nano-ud-q4_k_xl
+LimitMEMLOCK=infinity
+OOMScoreAdjust=500
+ExecStart=/mnt/models/strata-sm61-turbo-0235/build-nemochonk-sm61/strata-nemochonk --model /mnt/models/gguf/nemochonk-nano-ud-q4_k_xl/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --mtp 1 --mtp-gguf /mnt/models/gguf/nemochonk-nano-ud-q4_k_xl/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf --kv q8_0 --ctx 131072 --elastic 1 --kv-init 4096 --cuda-graph 1 --vram-reserve-gb 0.30 --cpu-threads 10 --host 127.0.0.1 --port 18086 --served-model-name mistral-5-nano
+Restart=no
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

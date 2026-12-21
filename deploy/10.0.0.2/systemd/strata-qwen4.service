@@ -1,0 +1,17 @@
+[Unit]
+Description=Strata Qwen4-35B-A3B sm_61 Production Server
+After=network-online.target nvidia-powerlimit.service jarvis.service
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/mnt/models/strata-qwen4
+LimitMEMLOCK=infinity
+CPUAffinity=0-6
+OOMScoreAdjust=500
+ExecStart=/mnt/models/strata-qwen4/.venv/bin/python /mnt/models/strata-sm61-turbo-0235/src/terminal/serve/server.py --engine strata --config /mnt/models/strata-data/qwen4-35b-sm61-swift-prod.json --host 127.0.0.1 --port 18085
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
