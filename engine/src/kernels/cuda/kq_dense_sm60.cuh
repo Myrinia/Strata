@@ -655,7 +655,7 @@ inline std::size_t smem_bytes_b32_dp4a(int ncols, int tile_b32, bool need_sum = 
 }
 
 template<int FMT, int NCOLS, int TPR>
-__launch_bounds__(THREADS, 3)
+__launch_bounds__(THREADS, NCOLS <= 4 ? 4 : 3)
 __global__ void kernel_blk32_dp4a(const uint8_t* __restrict__ wq, const Q81Block* __restrict__ x, float* __restrict__ y,
                                   int n_in, int n_out, int tile_b32) {
     extern __shared__ uint4 kq_b32_dp4a_smem[];
@@ -1081,20 +1081,24 @@ inline bool launch_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in,
 template<int FMT, int NCOLS>
 inline bool launch_blk32_cols(const uint8_t* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
     const int nb32 = n_in / 32;
-    const int tpr = (nb32 >= 64 || n_out <= 1024) ? 16 : 8;
-    const int rpb = THREADS / tpr;
-    const int groups = (n_out + rpb - 1) / rpb;
     const int gcap = grid_cap_for_device();
     if (is_sm61_device()) {
-        const int tb = tile_b32_dp4a_for(nb32, NCOLS, tpr, FMT == 2);
+        const int tpr_d = (n_out <= 1024 && nb32 >= 64) ? 32 : ((nb32 >= 64 || n_out <= 1024) ? 16 : 8);
+        const int rpb_d = THREADS / tpr_d;
+        const int groups_d = (n_out + rpb_d - 1) / rpb_d;
+        const int tb = tile_b32_dp4a_for(nb32, NCOLS, tpr_d, FMT == 2);
         const std::size_t smem = smem_bytes_b32_dp4a(NCOLS, tb, FMT == 2);
         if (smem <= 48 * 1024) {
-            const int grid = (nb32 <= tb) ? (groups < gcap ? groups : gcap) : groups;
-            if (tpr == 16) kernel_blk32_dp4a<FMT, NCOLS, 16><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
+            const int grid = (nb32 <= tb) ? (groups_d < gcap ? groups_d : gcap) : groups_d;
+            if (tpr_d == 32) kernel_blk32_dp4a<FMT, NCOLS, 32><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
+            else if (tpr_d == 16) kernel_blk32_dp4a<FMT, NCOLS, 16><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
             else kernel_blk32_dp4a<FMT, NCOLS, 8><<<grid, THREADS, smem, s>>>(w, x, y, n_in, n_out, tb);
             return true;
         }
     }
+    const int tpr = (nb32 >= 64 || n_out <= 1024) ? 16 : 8;
+    const int rpb = THREADS / tpr;
+    const int groups = (n_out + rpb - 1) / rpb;
     const int tb = tile_b32_for(nb32, NCOLS, tpr, FMT == 2);
     const std::size_t smem = smem_bytes_b32(NCOLS, tb, FMT == 2);
     if (smem > 48 * 1024) return false;

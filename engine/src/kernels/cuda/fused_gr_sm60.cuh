@@ -387,7 +387,7 @@ __global__ void __launch_bounds__(THREADS, STRATA_GR_UP_MIN_BLKS(T)) gr_up_q8_sm
 
 // ---- sm_61 DP4A GR Q8 kernels (STRATA_GR_DP4A_SM61=1): int8x4 + per-32 scale smem (3.56x smaller), __dp4a ----
 template <int T, int RPW = 2>
-__global__ void __launch_bounds__(THREADS, T <= 5 ? 3 : 2)
+__global__ void __launch_bounds__(THREADS, T <= 4 ? 4 : (T <= 5 ? 3 : 2))
 gr_down_q8_sm61_dp4a_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
 #if defined(__CUDA_ARCH__)
     static_assert(Q8_KC / 4 <= THREADS && (Q8_KC % 32) == 0, "gr_down_q8_sm61_dp4a_kernel geometry");
@@ -648,7 +648,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             if (q8_sm60 == Q8_SM60_AUTO) {
                 if (gr_dp4a_sm61) {
-                    if constexpr (T <= 2) {
+                    if constexpr (T <= 4) {
                         gr_down_q8_sm61_dp4a_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
                     } else {
                         gr_down_q8_sm61_dp4a_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);

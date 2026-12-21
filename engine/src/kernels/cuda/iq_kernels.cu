@@ -7102,7 +7102,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         tm = stock_tile;
     }
     if (L.d_type == 12 && i8_q4k_down_enabled()) {
-        if (!tm_set && tm > 2) tm = 2;   // sm_61: keep Q4_K down at TM=2 (39,952 B smem -> 2 CTAs/SM, 0 spills)
+        if (!tm_set && tm > 3) tm = 3;   // sm_61: TM=3 (45,584 B smem -> 2 CTAs/SM under 96 KB/SM, +6.5-7.5% prefill)
         static std::atomic<bool> said_q4k{false};
         if (!said_q4k.exchange(true))
             std::fprintf(stderr, "native_expert_i8: sm_61 Q4_K down active (STRATA_I8_Q4K_DOWN=1, TM=%d, smem=%zu B)\n",
