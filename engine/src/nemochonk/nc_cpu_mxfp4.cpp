@@ -674,8 +674,10 @@ void CpuMxfp4Pool::async_loop() {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
+        const auto run_t0 = std::chrono::steady_clock::now();
         run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
                    async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+        async_seconds_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count();
         async_done_.store(true, std::memory_order_release);
     }
 }

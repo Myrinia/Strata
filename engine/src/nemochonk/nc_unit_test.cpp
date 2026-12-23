@@ -2954,6 +2954,94 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
+static bool test_mxfp4_simt_grouped_parity() {
+    // STRATA_NC_EXPERT_SIMT=1 (FP32, 4 rows per thread) and =2 (fixed point, DP4A) against the default grouped kernels:
+    // full and partial groups, -0 weights, scale bytes over a wide range, an all-zero token and activations of mixed size.
+    // Every kernel rounds the intermediate activations to BF16, so a tiny difference before that rounding can flip a last bit.
+    // Fixed point is therefore judged against a double-precision reference: it may not be less accurate than the default.
+    int dev = 0; cudaGetDevice(&dev);
+    cudaDeviceProp prop{}; cudaGetDeviceProperties(&prop, dev);
+    if (prop.major * 10 + prop.minor < 61) { std::printf("[SKIP] MXFP4 SIMT grouped parity needs sm_61\n"); return true; }
+    const int T = 21, L = 768, I = 4096;
+    std::mt19937 rng(61);
+    const size_t wb = (size_t)I * L / 2, sb = (size_t)I * L / 32;
+    std::vector<uint8_t> w(2 * (wb + sb));
+    for (auto& b : w) b = (uint8_t)rng();
+    for (size_t i = 0; i < sb; ++i) { w[wb + i] = (uint8_t)(112 + rng() % 13); w[2 * wb + sb + i] = (uint8_t)(110 + rng() % 13); }
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<__nv_bfloat16> x((size_t)T * L);
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < L; ++i) x[(size_t)t * L + i] = __float2bfloat16(t == 4 ? 0.0f : nd(rng) * std::ldexp(1.0f, -(int)(rng() % 12)));
+    std::vector<int32_t> tok(T); std::vector<float> wt(T);
+    for (int t = 0; t < T; ++t) { tok[t] = (t * 8) % T; wt[t] = 0.05f + 0.04f * (float)t; }
+    uint8_t* dw; __nv_bfloat16 *dx, *di; int32_t* dt; float *dwt, *da; GpuExpertGroup* dg; void* ds;
+    cudaMalloc(&dw, w.size()); cudaMalloc(&dx, x.size() * 2); cudaMalloc(&di, (size_t)T * I * 2); cudaMalloc(&dt, T * 4);
+    cudaMalloc(&dwt, T * 4); cudaMalloc(&da, (size_t)T * L * 4); cudaMalloc(&dg, 3 * sizeof(GpuExpertGroup));
+    cudaMalloc(&ds, nc_mxfp4_i16_scratch_bytes(T, T, L, I));
+    GpuExpertGroup g[3];
+    for (int k = 0; k < 3; ++k) g[k] = GpuExpertGroup{dw, dw + wb, dw + wb + sb, dw + 2 * wb + sb, 8 * k, k < 2 ? 8 : 5};
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice); cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dt, tok.data(), T * 4, cudaMemcpyHostToDevice); cudaMemcpy(dwt, wt.data(), T * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, g, sizeof(g), cudaMemcpyHostToDevice);
+    std::vector<float> out[3];
+    for (int mode = 0; mode < 3; ++mode) {
+        cudaMemset(da, 0, (size_t)T * L * 4);
+        if (mode == 2) nc_mxfp4_experts_gpu_grouped_i16(dx, T, dg, 3, T, dt, dwt, di, da, ds, L, I, 16.0f, nullptr);
+        else nc_mxfp4_experts_gpu_grouped(dx, dg, 3, dt, dwt, di, da, L, I, 16.0f, nullptr, false, mode == 1);
+        out[mode].resize((size_t)T * L);
+        cudaMemcpy(out[mode].data(), da, (size_t)T * L * 4, cudaMemcpyDeviceToHost);
+    }
+    bool ok = cudaGetLastError() == cudaSuccess;
+    static const double kE2M1[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    auto matvec = [&](const uint8_t* p, const uint8_t* s, int rows, int cols, const std::vector<double>& in, std::vector<double>& res) {
+        res.assign((size_t)rows, 0.0);
+        for (int r = 0; r < rows; ++r)
+            for (int blk = 0; blk < cols / 32; ++blk) {
+                double acc = 0.0;
+                for (int i = 0; i < 32; ++i) {
+                    const size_t c = (size_t)blk * 32 + i;
+                    const uint8_t nib = (p[(size_t)r * (cols / 2) + c / 2] >> ((c & 1) * 4)) & 15u;
+                    acc += ((nib & 8) ? -kE2M1[nib & 7] : kE2M1[nib & 7]) * in[c];
+                }
+                res[(size_t)r] += std::ldexp(acc, (int)s[(size_t)r * (cols / 32) + blk] - 127);
+            }
+    };
+    double err_ref[3] = {};   // relative error against the exact result, worst token
+    for (int t = 0; t < T; t += 3) {
+        std::vector<double> in(L), mid, res;
+        for (int i = 0; i < L; ++i) in[(size_t)i] = __bfloat162float(x[(size_t)tok[t] * L + i]);
+        matvec(w.data(), w.data() + wb, I, L, in, mid);
+        for (auto& v : mid) { const double c = v > 0.0 ? 16.0 * std::tanh(v / 16.0) : 0.0; v = c * c; }
+        matvec(w.data() + wb + sb, w.data() + 2 * wb + sb, L, I, mid, res);
+        for (int mode = 0; mode < 3; ++mode) {
+            double e = 0, n = 0;
+            for (int i = 0; i < L; ++i) {
+                const double r = res[(size_t)i] * wt[t], o = out[mode][(size_t)tok[t] * L + i];
+                e += (o - r) * (o - r); n += r * r;
+            }
+            if (n > 0) err_ref[mode] = std::max(err_ref[mode], std::sqrt(e / n));
+        }
+    }
+    std::printf("[INFO] MXFP4 grouped SIMT, worst relative error against double precision: default %.3e, mode 1 %.3e, mode 2 %.3e\n",
+                err_ref[0], err_ref[1], err_ref[2]);
+    for (int mode = 1; mode < 3; ++mode) {
+        double worst = 1.0, zero = 0.0;
+        for (int t = 0; t < T; ++t) {
+            double d = 0, a = 0, b = 0;
+            for (int i = 0; i < L; ++i) {
+                const double r = out[0][(size_t)t * L + i], o = out[mode][(size_t)t * L + i];
+                d += r * o; a += r * r; b += o * o;
+            }
+            if (t == 4) zero = a + b; else worst = std::min(worst, d / (std::sqrt(a * b) + 1e-30));
+        }
+        const bool m_ok = worst > (mode == 1 ? 0.9999999 : 0.99999) && err_ref[mode] < 1.05 * err_ref[0] && zero == 0.0;
+        ok &= m_ok;
+        std::printf("[%s] MXFP4 grouped SIMT mode %d vs default: worst token cos=%.9f\n", m_ok ? "PASS/CHECK" : "FAIL", mode, worst);
+    }
+    cudaFree(dw); cudaFree(dx); cudaFree(di); cudaFree(dt); cudaFree(dwt); cudaFree(da); cudaFree(dg); cudaFree(ds);
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -2984,6 +3072,7 @@ int main() {
     ok &= test_gpu_sampling();
     ok &= test_gumbel_top_draw_clamp();
     ok &= test_mxfp4_tc_grouped_parity();
+    ok &= test_mxfp4_simt_grouped_parity();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
     ok &= test_dense_bf16_prefill_cache();

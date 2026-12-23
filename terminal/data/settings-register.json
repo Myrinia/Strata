@@ -50742,7 +50742,7 @@
    "reads": [
     {
      "file": "engine/src/nemochonk/nc_engine.cu",
-     "line": 3175,
+     "line": 3440,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50768,6 +50768,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NC_EXPERT_SIMT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 68,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "NemoChonk engine, cards without tensor cores, prompts of 32 tokens or more: expert kernels 1 = FP32 with 4 rows per thread, 2 = 16-bit fixed point with DP4A. 0 (default) keeps the grouped FP32 kernels.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NC_GDP_WY_MIN_T",
    "backends": [
     "cuda-hip"
@@ -50775,7 +50803,7 @@
    "reads": [
     {
      "file": "engine/src/nemochonk/nc_engine.cu",
-     "line": 2194,
+     "line": 2402,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50797,6 +50825,62 @@
    "status": "research",
    "owner": "",
    "note": "NemoChonk engine: the prompt length from which the chunked WY form of the GDP scan is used instead of the sequential one; a tuning knob, no person sets it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_LEND_SCRATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 3722,
+     "backend": "cuda-hip",
+     "fn": "nc_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "NemoChonk engine, needs --elastic 1: 1 lends the prompt's working memory to the expert pool while the answer is written, so more experts fit on the card.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_POOL_SPREAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 4319,
+     "backend": "cuda-hip",
+     "fn": "nc_env_on"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "NemoChonk engine, needs --elastic 1: 1 lays the expert pool out as one slot of every layer per row, so memory given back or taken is shared by all layers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53849,6 +53933,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_COLD_BUFS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 55,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "NemoChonk engine, with STRATA_PCIE_COLD_PREFILL=1: number of staging buffers on the card, 2 (default) to 8, about 32 MiB of VRAM each.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PCIE_COLD_PIN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "NemoChonk engine, with STRATA_PCIE_COLD_PREFILL=1: 1 page-locks the experts in RAM, so the card copies from them directly. The locked memory (about 46 GiB for the Q4_K_XL file) cannot be swapped out.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_COLD_PREFILL",
    "backends": [
     "cuda-hip"
@@ -53856,14 +53996,14 @@
    "reads": [
     {
      "file": "engine/src/nemochonk/nc_engine.cu",
-     "line": 3810,
+     "line": 52,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
    "default_state": null,
-   "code_default": "-1",
+   "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -53878,6 +54018,62 @@
    "status": "default",
    "owner": "",
    "note": "NemoChonk engine: 1 (the default) streams cold host-RAM experts over PCIe during a prefill of 32 tokens or more on sm_80+; 0 turns it off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PCIE_COLD_SPLIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "NemoChonk engine, with STRATA_PCIE_COLD_PREFILL=1: what copying one cold expert to the card costs, counted in CPU token tasks. Experts with less work stay on the CPU. 0 (default) sends every cold expert to the card; 10 measured best on a GTX 1080 Ti with 12 CPU threads.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PCIE_COLD_STATS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 56,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "NemoChonk engine: 1 prints counters of the cold-expert copy per prompt on stderr. It adds waits and makes the prompt slower; for measuring only.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54296,7 +54492,7 @@
     },
     {
      "file": "engine/src/nemochonk/nc_engine.cu",
-     "line": 3263,
+     "line": 3528,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -88715,7 +88911,7 @@
    "reads": [
     {
      "file": "engine/src/nemochonk/nc_unit_test.cpp",
-     "line": 1840,
+     "line": 1844,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

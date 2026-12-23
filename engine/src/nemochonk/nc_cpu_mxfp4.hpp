@@ -91,6 +91,7 @@ public:
                             const float* latent_in_all, float* out_accum, int n_tokens,
                             int latent_dim, int inter_dim, float clamp_scale);
     void wait_groups_async();
+    double last_async_seconds() const { return async_seconds_; }   // wall time of the last async run, valid after the wait
 
     // Single-task convenience wrapper (unit tests)
     void run_tasks(const CpuExpertTask* tasks, int n_tasks,
@@ -103,6 +104,7 @@ private:
     void run_single_range(int tid);
 
     int num_threads_ = 1;
+    double async_seconds_ = 0.0;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};

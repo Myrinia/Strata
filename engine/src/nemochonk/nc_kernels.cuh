@@ -311,7 +311,16 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false,
+    bool simt_rows = false);   // true: 4 rows x 8 tokens per thread instead of 1 x 8 (prefill on cards without tensor cores)
+
+// Fixed-point (DP4A) form of nc_mxfp4_experts_gpu_grouped for prefill on Pascal. inter_scratch holds n_tasks rows and is
+// overwritten with the fixed-point image; i16_scratch needs nc_mxfp4_i16_scratch_bytes().
+size_t nc_mxfp4_i16_scratch_bytes(int max_tokens, int max_tasks, int latent_dim, int inter_dim);
+void nc_mxfp4_experts_gpu_grouped_i16(
+    const __nv_bfloat16* latent_in, int n_tokens, const GpuExpertGroup* d_groups, int n_groups, int n_tasks,
+    const int32_t* d_group_tok_ids, const float* d_group_weights, __nv_bfloat16* inter_scratch, float* latent_accum,
+    void* i16_scratch, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
