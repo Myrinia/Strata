@@ -61,7 +61,7 @@ MODEL_CONFIGS: dict[str, dict] = {
         "model_id": "mistral-5-nano",
         "max_model_len": 131072,
         "context_length": 131072,
-        "input_modalities": ["text"],
+        "input_modalities": ["text", "image"],
     },
 }
 
@@ -213,12 +213,12 @@ def _idle_loop() -> None:
         with _state_lock:
             if (
                 _active_model is not None
-                and _active_model != "qwen4"
+                and _active_model != "mistral-5-nano"
                 and not _swapping
                 and _active_requests == 0
                 and (time.time() - _last_request_ts) > IDLE_RETURN_SEC
             ):
-                _perform_swap("qwen4")
+                _perform_swap("mistral-5-nano")
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +227,7 @@ def _idle_loop() -> None:
 
 
 def detect_startup() -> str | None:
-    """Detect which model is already active; start qwen4 if none."""
+    """Detect which model is already active; start mistral-5-nano (the default) if none."""
     global _active_model
 
     for key, cfg in MODEL_CONFIGS.items():
@@ -235,16 +235,16 @@ def detect_startup() -> str | None:
             _active_model = key
             return key
 
-    # Neither active â€“ start qwen4
-    _set_hugepages(MODEL_CONFIGS["qwen4"]["hugepages"])
-    _start_unit(MODEL_CONFIGS["qwen4"]["unit"])
+    # Neither active - start mistral-5-nano
+    _set_hugepages(MODEL_CONFIGS["mistral-5-nano"]["hugepages"])
+    _start_unit(MODEL_CONFIGS["mistral-5-nano"]["unit"])
     if _wait_health(
-        MODEL_CONFIGS["qwen4"]["port"],
-        MODEL_CONFIGS["qwen4"]["health_path"],
+        MODEL_CONFIGS["mistral-5-nano"]["port"],
+        MODEL_CONFIGS["mistral-5-nano"]["health_path"],
         timeout=120.0,
     ):
-        _active_model = "qwen4"
-        return "qwen4"
+        _active_model = "mistral-5-nano"
+        return "mistral-5-nano"
 
     _active_model = None
     return None
@@ -289,12 +289,9 @@ class RouterHandler(BaseHTTPRequestHandler):
     # ---- GET --------------------------------------------------------------
 
     def do_GET(self) -> None:  # noqa: N802
-        global _last_request_ts
+        # A GET is no work for a model: it must not hold back the return to the default model.
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
-
-        with _state_lock:
-            _last_request_ts = time.time()
 
         if path == "/router/status":
             self._handle_router_status()
@@ -332,11 +329,11 @@ class RouterHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length > 0 else b""
 
         # Extract model name
-        target = "qwen4"
+        target = "mistral-5-nano"
         try:
             req_json = json.loads(body)
             raw_model = req_json.get("model", "")
-            target = MODEL_ALIASES.get(raw_model, "qwen4")
+            target = MODEL_ALIASES.get(raw_model, "mistral-5-nano")
         except Exception:
             pass
 

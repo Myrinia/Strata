@@ -1,6 +1,6 @@
 [Unit]
 Description=Strata Auto-Swap OpenAI Router (Qwen4-35B <-> Mistral 5 Nano)
-After=network-online.target strata-qwen4.service
+After=network-online.target strata-nemochonk.service
 
 [Service]
 Type=simple
