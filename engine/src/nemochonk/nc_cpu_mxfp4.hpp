@@ -27,6 +27,9 @@ struct NcCpuActQ8_1 {
     float s;
     int8_t qs[32];
 };
+static_assert(sizeof(NcCpuActQ8_1) == 40, "NcCpuActQ8_1 must be 40 bytes");
+
+inline constexpr int nc_cpu_q8_1_blocks_per_row(int K) noexcept { return K >> 5; }
 
 // A grouped CPU expert job: ONE expert evaluated across `count` (1..8) tokens in one pass over weight bytes!
 struct CpuExpertGroup {
@@ -82,15 +85,23 @@ public:
     int num_threads() const { return num_threads_; }
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
+    // Optional prequant_q8: [n_tokens * nc_cpu_q8_1_blocks_per_row(latent_dim)] pre-quantized Q8_1 activations.
+    // zero_untouched=false skips zeroing out_accum rows for tokens not touched by any group (for sparse Wave 2 H2D).
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
-                    int latent_dim, int inter_dim, float clamp_scale);
+                    int latent_dim, int inter_dim, float clamp_scale,
+                    const NcCpuActQ8_1* prequant_q8 = nullptr,
+                    bool zero_untouched = true);
 
     // Zero-syscall async dispatch on persistent coordinator thread
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
-                            int latent_dim, int inter_dim, float clamp_scale);
+                            int latent_dim, int inter_dim, float clamp_scale,
+                            const NcCpuActQ8_1* prequant_q8 = nullptr,
+                            bool zero_untouched = true);
     void wait_groups_async();
+    double last_async_seconds() const { return async_seconds_; }   // wall time of the last async run, valid after the wait
+    uint32_t last_dirty_tok_mask() const noexcept { return last_dirty_tok_mask_.load(std::memory_order_acquire); }
 
     // Single-task convenience wrapper (unit tests)
     void run_tasks(const CpuExpertTask* tasks, int n_tasks,
@@ -103,6 +114,7 @@ private:
     void run_single_range(int tid);
 
     int num_threads_ = 1;
+    double async_seconds_ = 0.0;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
@@ -120,6 +132,11 @@ private:
     int cur_latent_dim_ = 768;
     int cur_inter_dim_ = 4096;
     float cur_clamp_ = 16.0f;
+    const NcCpuActQ8_1* cur_prequant_q8_ = nullptr;
+    bool cur_zero_untouched_ = true;
+    uint32_t cur_active_tok_mask_ = 0;
+    bool cur_use_tok_mask_ = true;
+    std::atomic<uint32_t> last_dirty_tok_mask_{0};
 
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
@@ -131,6 +148,11 @@ private:
     std::vector<int> grp_inter_off_;
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
+    std::vector<uint32_t> tls_dirty_masks_;
+    std::vector<float> tls_fused_inter_;
+    std::vector<NcCpuActQ8_1> tls_fused_kq_inter_;
+    std::vector<float> deq_latent_buf_;
+    int cur_tile_chunk_ = 1;
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
 
@@ -149,6 +171,8 @@ private:
     int async_latent_dim_ = 768;
     int async_inter_dim_ = 4096;
     float async_clamp_ = 16.0f;
+    const NcCpuActQ8_1* async_prequant_q8_ = nullptr;
+    bool async_zero_untouched_ = true;
 };
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)
@@ -162,6 +186,9 @@ float nc_mxfp4_dot_f32_avx2_impl(const uint8_t* packed_row, const uint8_t* scale
 void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
                                    const uint8_t* scale_base,  size_t scale_stride,
                                    const float* x, int K, float out4[4]) noexcept;
+void nc_mxfp4_gemv_4rows_multi_tok_avx2_impl(const uint8_t* packed_base, size_t packed_stride,
+                                             const uint8_t* scale_base,  size_t scale_stride,
+                                             const float* const* x_ptrs, int cnt, int K, float* out_4xm) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
 
@@ -176,6 +203,8 @@ void nc_q3k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* cons
                                     int cnt, int K, float* out_m) noexcept;
 void nc_q8_0_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,
                                      int cnt, int K, float* out_m) noexcept;
+bool nc_kquant_gemv_4rows_avx2_impl(NcQuantType qt, const uint8_t* row_base, size_t row_stride,
+                                    const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_4xm) noexcept;
 void nc_f32_to_bf16_avx2_impl(const float* src, uint16_t* dst, size_t n) noexcept;
 #endif
 

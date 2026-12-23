@@ -728,12 +728,13 @@ __host__ __device__ constexpr size_t kq_row_bytes_ct(int K) {
 // ============================================================================
 // 3. Dense K-Quant GEMV Kernels (M=1 specialized & M=2..4, BF16 or FP32 out)
 // ============================================================================
-template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4>
+template <NcQuantType QT, int NC, int R, typename OutT, int WPB = 4, bool IDX = false>
 __global__ void __launch_bounds__(WPB * 32, 4)
 k_kquant_gemv(const uint8_t* __restrict__ W,
               const uint8_t* __restrict__ act_img,
               OutT* __restrict__ C,
-              int M, int N, int K, size_t col_bytes, size_t dsz) {
+              int M, int N, int K, size_t col_bytes, size_t dsz,
+              const int32_t* __restrict__ idx_map = nullptr, int W_N = 0) {
     const int warp_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int row0    = (blockIdx.x * WPB + warp_id) * R;
@@ -743,7 +744,12 @@ k_kquant_gemv(const uint8_t* __restrict__ W,
     const uint8_t* wr[R];
     #pragma unroll
     for (int r = 0; r < R; ++r) {
-        const int rr = (row0 + r < N) ? (row0 + r) : (N - 1);
+        const int rr_raw = (row0 + r < N) ? (row0 + r) : (N - 1);
+        int rr = rr_raw;
+        if constexpr (IDX) {
+            rr = idx_map[rr_raw];
+            if (rr < 0 || rr >= W_N) rr = 0;
+        }
         wr[r] = W + (size_t)rr * rb;
     }
 
@@ -1381,18 +1387,89 @@ void launch_kquant_gemv_t(const uint8_t* W, const uint8_t* act_img, OutT* C,
     if (M == 1) {
         if (N >= 1024) {
             const int blocks = (N + 7) / 8;
-            k_kquant_gemv<QT, 1, 2, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+            k_kquant_gemv<QT, 1, 2, OutT, 4, false><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
         } else {
             const int blocks = (N + 1) / 2;
-            k_kquant_gemv<QT, 1, 1, OutT, 2><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
+            k_kquant_gemv<QT, 1, 1, OutT, 2, false><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N, K, cs, dsz);
         }
     } else if (M <= 4) {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 4, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        k_kquant_gemv<QT, 4, 1, OutT, 4, false><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     } else {
         const int blocks = (N + 3) / 4;
-        k_kquant_gemv<QT, 6, 1, OutT, 4><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
+        k_kquant_gemv<QT, 6, 1, OutT, 4, false><<<blocks, 128, 0, stream>>>(W, act_img, C, M, N, K, cs, dsz);
     }
+}
+
+template <NcQuantType QT>
+void launch_kquant_indexed_gemv_m1(const uint8_t* W, const uint8_t* act_img,
+                                   const int32_t* idx_map, float* C,
+                                   int N_idx, int W_N, int K, cudaStream_t stream) {
+    const size_t dsz = nc_act_img_dsz(K);
+    const size_t cs  = nc_act_img_col_bytes(K);
+    if (N_idx >= 1024) {
+        const int blocks = (N_idx + 7) / 8;
+        k_kquant_gemv<QT, 1, 2, float, 4, true><<<blocks, 128, 0, stream>>>(W, act_img, C, 1, N_idx, K, cs, dsz, idx_map, W_N);
+    } else {
+        const int blocks = (N_idx + 1) / 2;
+        k_kquant_gemv<QT, 1, 1, float, 2, true><<<blocks, 64, 0, stream>>>(W, act_img, C, 1, N_idx, K, cs, dsz, idx_map, W_N);
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_f16_gemv_m1_idx(const __nv_bfloat16* __restrict__ A, const __half* __restrict__ W,
+                  const int32_t* __restrict__ idx_map, float* __restrict__ C,
+                  int N_idx, int W_N, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + warp_id;
+    if (row >= N_idx) return;
+    int rr = idx_map[row];
+    if (rr < 0 || rr >= W_N) rr = 0;
+    const int K8 = K >> 3;
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (int64_t)rr * K);
+    float acc = 0.0f;
+    for (int i = lane; i < K8; i += 32) {
+        uint4 wv = __ldg(wr + i);
+        uint4 av = __ldg(reinterpret_cast<const uint4*>(A) + i);
+        const __half2* wh = reinterpret_cast<const __half2*>(&wv);
+        const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+        float2 w0 = __half22float2(wh[0]), w1 = __half22float2(wh[1]);
+        float2 w2 = __half22float2(wh[2]), w3 = __half22float2(wh[3]);
+        acc = fmaf(kq_bf16_to_f32(ab[0]), w0.x, acc); acc = fmaf(kq_bf16_to_f32(ab[1]), w0.y, acc);
+        acc = fmaf(kq_bf16_to_f32(ab[2]), w1.x, acc); acc = fmaf(kq_bf16_to_f32(ab[3]), w1.y, acc);
+        acc = fmaf(kq_bf16_to_f32(ab[4]), w2.x, acc); acc = fmaf(kq_bf16_to_f32(ab[5]), w2.y, acc);
+        acc = fmaf(kq_bf16_to_f32(ab[6]), w3.x, acc); acc = fmaf(kq_bf16_to_f32(ab[7]), w3.y, acc);
+    }
+    float s = kq_warp_sum(acc);
+    if (lane == 0) C[row] = s;
+}
+
+__global__ void __launch_bounds__(128, 4)
+k_f32_gemv_m1_idx(const __nv_bfloat16* __restrict__ A, const float* __restrict__ W,
+                  const int32_t* __restrict__ idx_map, float* __restrict__ C,
+                  int N_idx, int W_N, int K) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + warp_id;
+    if (row >= N_idx) return;
+    int rr = idx_map[row];
+    if (rr < 0 || rr >= W_N) rr = 0;
+    const int K4 = K >> 2;
+    const float4* wr = reinterpret_cast<const float4*>(W + (int64_t)rr * K);
+    const uint2*  ar = reinterpret_cast<const uint2*>(A);
+    float acc = 0.0f;
+    for (int i = lane; i < K4; i += 32) {
+        float4 wv = __ldg(wr + i);
+        uint2  av = __ldg(ar + i);
+        const __nv_bfloat16* ab = reinterpret_cast<const __nv_bfloat16*>(&av);
+        acc = fmaf(kq_bf16_to_f32(ab[0]), wv.x, acc);
+        acc = fmaf(kq_bf16_to_f32(ab[1]), wv.y, acc);
+        acc = fmaf(kq_bf16_to_f32(ab[2]), wv.z, acc);
+        acc = fmaf(kq_bf16_to_f32(ab[3]), wv.w, acc);
+    }
+    float s = kq_warp_sum(acc);
+    if (lane == 0) C[row] = s;
 }
 
 template <typename DstT>
@@ -1834,6 +1911,60 @@ void nc_kquant_experts_gpu_grouped(
         case NcQuantType::Q4_1:    k_kquant_moe_w2_grouped<NcQuantType::Q4_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q5_0:    k_kquant_moe_w2_grouped<NcQuantType::Q5_0><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
         case NcQuantType::Q5_1:    k_kquant_moe_w2_grouped<NcQuantType::Q5_1><<<g2, 256, 0, stream>>>(inter_act_scratch, d_groups, n_groups, d_group_tok_ids, d_group_weights, latent_accum, latent_dim, inter_dim, i_cs, i_dsz); break;
+        default: break;
+    }
+}
+
+bool nc_kquant_indexed_gemv_supported(NcQuantType qt) {
+    switch (qt) {
+        case NcQuantType::F16:
+        case NcQuantType::F32:
+        case NcQuantType::Q4_K:
+        case NcQuantType::Q6_K:
+        case NcQuantType::Q5_K:
+        case NcQuantType::Q3_K:
+        case NcQuantType::Q8_0:
+        case NcQuantType::Q2_K:
+        case NcQuantType::Q4_0:
+        case NcQuantType::Q4_1:
+        case NcQuantType::Q5_0:
+        case NcQuantType::Q5_1:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void nc_kquant_indexed_gemv_f32(const __nv_bfloat16* A, const uint8_t* A_act_img,
+                                  const NcLinearWeight& W, const int32_t* d_vocab_ids,
+                                  float* C, int N_idx, uint8_t* act_scratch,
+                                  cudaStream_t stream) {
+    if (N_idx <= 0 || W.N <= 0 || W.K <= 0 || !d_vocab_ids) return;
+    const int K = W.K;
+    if (W.qtype == NcQuantType::F16) {
+        k_f16_gemv_m1_idx<<<(N_idx + 3) / 4, 128, 0, stream>>>(A, reinterpret_cast<const __half*>(W.raw), d_vocab_ids, C, N_idx, W.N, K);
+        return;
+    }
+    if (W.qtype == NcQuantType::F32) {
+        k_f32_gemv_m1_idx<<<(N_idx + 3) / 4, 128, 0, stream>>>(A, reinterpret_cast<const float*>(W.raw), d_vocab_ids, C, N_idx, W.N, K);
+        return;
+    }
+    const uint8_t* img = A_act_img;
+    if (img == nullptr) {
+        nc_quant_bf16_to_act_img(A, act_scratch, 1, K, stream);
+        img = act_scratch;
+    }
+    switch (W.qtype) {
+        case NcQuantType::Q4_K: launch_kquant_indexed_gemv_m1<NcQuantType::Q4_K>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q6_K: launch_kquant_indexed_gemv_m1<NcQuantType::Q6_K>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q5_K: launch_kquant_indexed_gemv_m1<NcQuantType::Q5_K>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q3_K: launch_kquant_indexed_gemv_m1<NcQuantType::Q3_K>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q8_0: launch_kquant_indexed_gemv_m1<NcQuantType::Q8_0>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q2_K: launch_kquant_indexed_gemv_m1<NcQuantType::Q2_K>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q4_0: launch_kquant_indexed_gemv_m1<NcQuantType::Q4_0>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q4_1: launch_kquant_indexed_gemv_m1<NcQuantType::Q4_1>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q5_0: launch_kquant_indexed_gemv_m1<NcQuantType::Q5_0>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
+        case NcQuantType::Q5_1: launch_kquant_indexed_gemv_m1<NcQuantType::Q5_1>(W.raw, img, d_vocab_ids, C, N_idx, W.N, K, stream); break;
         default: break;
     }
 }

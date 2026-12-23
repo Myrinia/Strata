@@ -48,6 +48,8 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    bool mmproj_cpu = false;            // --mmproj-cpu: run Pixtral vision encoder on CPU (0 VRAM)
+    int mmproj_max_edge = -1;           // --mmproj-max-edge N: cap longest image edge (-1 = auto: 560 on CPU, 0 = model default)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -425,6 +427,168 @@ inline void nc_assign_vram_peer_slots(const std::vector<int>& ordered,
 }
 
 // Decode a `--serve` `image=` path value (`%20` -> space, `%25` -> `%`, single-pass inverse of encode_path).
+// Wave 3 S3-FIFO / Clock-2Bit + 2-Hit Ghost Admission Expert Cache Controller (zero CUDA calls; unit-tested in --cpu-only).
+struct NcS3FifoCache {
+    static constexpr int DEFAULT_GHOST_CAP = 128;
+
+    int num_experts = 0;
+    int vram_slots = 0;
+    int min_hits = 2;
+    int pin_core_slots = 0;
+    int clock_hand = 0;
+    int ghost_cap = DEFAULT_GHOST_CAP;
+    int ghost_head = 0;
+    uint64_t current_step = 1;
+
+    std::vector<uint8_t>  slot_freq;      // [vram_slots], 0..3
+    std::vector<uint8_t>  slot_pinned;    // [vram_slots], 1 = eprof core protected
+    std::vector<uint64_t> slot_last_step; // [vram_slots], step id of last touch/commit
+    std::vector<uint16_t> cold_hits;      // [num_experts], cold misses inside ghost window
+    std::vector<int16_t>  ghost_ring;     // [ghost_cap], -1 = empty/cleared
+
+    void init(int n_experts, int n_slots, int min_promote_hits = 2, int pin_core_pct = 35,
+              bool eprof_active = false, const std::vector<int>* slot_to_expert = nullptr,
+              int ghost_window = DEFAULT_GHOST_CAP) {
+        num_experts = std::max(0, n_experts);
+        vram_slots = std::max(0, n_slots);
+        min_hits = std::max(1, min_promote_hits);
+        ghost_cap = std::max(1, ghost_window);
+        clock_hand = 0;
+        ghost_head = 0;
+        current_step = 1;
+
+        const int clamped_pct = std::clamp(pin_core_pct, 0, 100);
+        pin_core_slots = (eprof_active && clamped_pct > 0 && vram_slots > 0)
+            ? std::min(vram_slots, (vram_slots * clamped_pct + 50) / 100)
+            : 0;
+
+        slot_freq.assign((size_t)vram_slots, (uint8_t)(eprof_active ? 1 : 0));
+        slot_pinned.assign((size_t)vram_slots, 0);
+        slot_last_step.assign((size_t)vram_slots, 0);
+        for (int s = 0; s < pin_core_slots; ++s) {
+            if (!slot_to_expert || (size_t)s >= slot_to_expert->size() || (*slot_to_expert)[(size_t)s] >= 0) {
+                slot_pinned[(size_t)s] = 1;
+                slot_freq[(size_t)s] = 3;
+            }
+        }
+        cold_hits.assign((size_t)num_experts, 0);
+        ghost_ring.assign((size_t)ghost_cap, -1);
+    }
+
+    void begin_step(uint64_t step_seq) {
+        current_step = step_seq;
+    }
+
+    void on_vram_hit(int slot) {
+        if (slot < 0 || slot >= vram_slots) return;
+        if (slot_freq[(size_t)slot] < 3) slot_freq[(size_t)slot]++;
+        slot_last_step[(size_t)slot] = current_step;
+    }
+
+    void on_cold_miss(int expert) {
+        if (expert < 0 || expert >= num_experts) return;
+        const int old_e = ghost_ring[(size_t)ghost_head];
+        if (old_e >= 0 && old_e < num_experts && cold_hits[(size_t)old_e] > 0) {
+            cold_hits[(size_t)old_e]--;
+        }
+        ghost_ring[(size_t)ghost_head] = (int16_t)expert;
+        ghost_head = (ghost_head + 1) % ghost_cap;
+        if (cold_hits[(size_t)expert] < UINT16_MAX) {
+            cold_hits[(size_t)expert]++;
+        }
+    }
+
+    bool is_eligible(int expert) const {
+        if (expert < 0 || expert >= num_experts) return false;
+        return (int)cold_hits[(size_t)expert] >= min_hits;
+    }
+
+    uint16_t cold_count(int expert) const {
+        if (expert < 0 || expert >= num_experts) return 0;
+        return cold_hits[(size_t)expert];
+    }
+
+    void clear_cold_hits(int expert) {
+        if (expert < 0 || expert >= num_experts) return;
+        cold_hits[(size_t)expert] = 0;
+        for (int16_t& g : ghost_ring) {
+            if (g == (int16_t)expert) g = -1;
+        }
+    }
+
+    // Select an eviction victim among active_slots (<= vram_slots).
+    // Prefers empty slots (< 0 in slot_to_expert); otherwise Clock-2Bit sweep skipping
+    // pinned core slots, slots touched in current_step, and already-claimed batch slots.
+    int pick_victim(const std::vector<int>& slot_to_expert,
+                    int active_slots = -1,
+                    const int* claimed_slots = nullptr, int n_claimed = 0) {
+        const int n_sl = (active_slots >= 0 && active_slots <= vram_slots) ? active_slots : vram_slots;
+        if (n_sl <= 0) return -1;
+        auto is_claimed = [&](int s) -> bool {
+            for (int i = 0; i < n_claimed; ++i) {
+                if (claimed_slots[i] == s) return true;
+            }
+            return false;
+        };
+        for (int s = 0; s < n_sl; ++s) {
+            if ((size_t)s < slot_to_expert.size() && slot_to_expert[(size_t)s] < 0 && !is_claimed(s)) {
+                return s;
+            }
+        }
+        if (clock_hand >= n_sl) clock_hand = 0;
+        const int max_checks = 4 * n_sl;
+        for (int iter = 0; iter < max_checks; ++iter) {
+            const int s = clock_hand;
+            clock_hand = (clock_hand + 1) % n_sl;
+            if (slot_pinned[(size_t)s]) continue;
+            if (slot_last_step[(size_t)s] == current_step) continue;
+            if (is_claimed(s)) continue;
+            if (slot_freq[(size_t)s] > 0) {
+                slot_freq[(size_t)s]--;
+                continue;
+            }
+            return s;
+        }
+        return -1;
+    }
+
+    void on_promote_launch(int expert, int slot) {
+        clear_cold_hits(expert);
+        if (slot >= 0 && slot < vram_slots) {
+            slot_freq[(size_t)slot] = 1;
+            slot_last_step[(size_t)slot] = current_step;
+        }
+    }
+
+    void on_commit(int slot, uint64_t step_seq = 0) {
+        if (slot >= 0 && slot < vram_slots) {
+            if (slot_freq[(size_t)slot] == 0) slot_freq[(size_t)slot] = 1;
+            slot_last_step[(size_t)slot] = (step_seq > 0) ? step_seq : current_step;
+        }
+    }
+};
+
+// Global per-step PCIe H2D promotion budget across all MoE layers.
+struct NcStepPromoBudget {
+    int max_per_step = 3;
+    int used_in_step = 0;
+    uint64_t step_seq = 1;
+
+    void begin_step(int max_promos = -1) {
+        if (max_promos >= 0) max_per_step = max_promos;
+        used_in_step = 0;
+        step_seq++;
+    }
+    int remaining() const {
+        return std::max(0, max_per_step - used_in_step);
+    }
+    bool try_consume() {
+        if (used_in_step >= max_per_step) return false;
+        used_in_step++;
+        return true;
+    }
+};
+
 inline std::string nc_decode_serve_path(const std::string& in) {
     std::string out;
     out.reserve(in.size());

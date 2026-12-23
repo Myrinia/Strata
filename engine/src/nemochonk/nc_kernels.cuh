@@ -176,6 +176,22 @@ void nc_kquant_linear_f32(cublasHandle_t handle,
                           __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
                           cudaStream_t stream, size_t scratch_elems = 0);
 
+bool nc_kquant_indexed_gemv_supported(NcQuantType qt);
+void nc_kquant_indexed_gemv_f32(const __nv_bfloat16* A, const uint8_t* A_act_img,
+                                  const NcLinearWeight& W, const int32_t* d_vocab_ids,
+                                  float* C, int N_idx, uint8_t* act_scratch,
+                                  cudaStream_t stream);
+
+bool nc_lm_head_indexed_supported(NcQuantType qt);
+void nc_lm_head_indexed_gemv_f32(const __nv_bfloat16* A, const NcLinearWeight& W,
+                                 const int32_t* d_vocab_ids, float* C, int N_idx,
+                                 uint8_t* act_scratch, cudaStream_t stream);
+
+bool nc_gather_tok_emb_supported(NcQuantType qt);
+void nc_gather_tok_emb(const uint8_t* d_tok_emb, NcQuantType qt, size_t row_bytes,
+                       const int32_t* d_tok_id, int tok_offset, int fallback_tok_id,
+                       __nv_bfloat16* d_out, int H, int V, cudaStream_t stream);
+
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
 void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
                         __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,
@@ -272,7 +288,17 @@ void nc_mqa_attention(const __nv_bfloat16* q,
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int32_t* topk_ids, float* topk_weights,
                         int T, int E, int K, float routed_scale,
-                        bool bias_in_score_space, cudaStream_t stream);
+                        bool bias_in_score_space, cudaStream_t stream,
+                        const int16_t* d_expert_to_slot = nullptr);
+
+inline void nc_moe_router_topk_masked(const float* router_logits, const float* router_biases,
+                                      int32_t* topk_ids, float* topk_weights,
+                                      const int16_t* d_expert_to_slot,
+                                      int T, int E, int K, float routed_scale,
+                                      bool bias_in_score_space, cudaStream_t stream) {
+    nc_moe_router_topk(router_logits, router_biases, topk_ids, topk_weights,
+                       T, E, K, routed_scale, bias_in_score_space, stream, d_expert_to_slot);
+}
 
 void nc_mxfp4_experts_gpu_batched(
     const __nv_bfloat16* latent_in,
@@ -311,7 +337,78 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false,
+    bool simt_rows = false);   // true: 4 rows x 8 tokens per thread instead of 1 x 8 (prefill on cards without tensor cores)
+
+// Wave 2: On-GPU MoE Split-Dispatch, Cold-Tail Mass Gate, Compact Dirty-Token Packing, Indirect Hot Launch
+static constexpr int NC_WAVE2_MAX_SPLIT_T = 16;
+static constexpr int NC_WAVE2_MAX_K       = 16;
+static constexpr int NC_WAVE2_MAX_EXPERTS = 512;
+
+struct alignas(16) NcMoePoolDesc {
+    const uint8_t* d_pool_base;
+    size_t         slot_stride;
+    size_t         off_w1_s;
+    size_t         off_w2_p;
+    size_t         off_w2_s;
+    int32_t        n_slots;
+    int32_t        n_experts;
+};
+
+struct alignas(16) ColdDispatchPacketHeader {
+    uint16_t n_cold_tasks;
+    uint16_t n_dirty_toks;
+    uint32_t dirty_tok_mask;
+    uint8_t  dirty_orig_tids[NC_WAVE2_MAX_SPLIT_T];
+    uint16_t all_topk_ids[NC_WAVE2_MAX_SPLIT_T * NC_WAVE2_MAX_K];
+    uint16_t cold_eids[NC_WAVE2_MAX_SPLIT_T * NC_WAVE2_MAX_K];
+    uint8_t  cold_compact_tids[NC_WAVE2_MAX_SPLIT_T * NC_WAVE2_MAX_K];
+    float    cold_weights[NC_WAVE2_MAX_SPLIT_T * NC_WAVE2_MAX_K];
+};
+
+void nc_moe_classify_pack(
+    const int32_t* topk_ids, const float* topk_weights,
+    const __nv_bfloat16* latent_in, const int16_t* d_expert_to_slot,
+    const NcMoePoolDesc& pool,
+    int T, int E, int K, int L,
+    float mass_thresh, int max_cold_per_tok, int max_group_size,
+    GpuExpertGroup* d_hot_groups, int32_t* d_hot_tok_ids, float* d_hot_weights,
+    int32_t* d_n_hot_groups,
+    ColdDispatchPacketHeader* d_cold_hdr, __nv_bfloat16* d_cold_lat_pack,
+    cudaStream_t stream);
+
+void nc_mxfp4_w1_act_grouped_indirect(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, const int32_t* d_n_groups, int max_groups,
+    const int32_t* d_group_tok_ids,
+    __nv_bfloat16* inter_out,
+    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
+
+void nc_mxfp4_experts_gpu_grouped_indirect(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, const int32_t* d_n_groups, int max_groups,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    __nv_bfloat16* inter_scratch,
+    float* latent_accum,
+    int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream, bool use_tc = false, bool simt_rows = false);
+
+void nc_scatter_add_bf16_to_f32(
+    const __nv_bfloat16* src_compact, const uint8_t* orig_tids,
+    float* dst_accum, int n_dirty_toks, int L, cudaStream_t stream);
+
+void nc_scatter_add_f32_to_f32(
+    const float* src_compact, const uint8_t* orig_tids,
+    float* dst_accum, int n_dirty_toks, int L, cudaStream_t stream);
+
+// Fixed-point (DP4A) form of nc_mxfp4_experts_gpu_grouped for prefill on Pascal. inter_scratch holds n_tasks rows and is
+// overwritten with the fixed-point image; i16_scratch needs nc_mxfp4_i16_scratch_bytes().
+size_t nc_mxfp4_i16_scratch_bytes(int max_tokens, int max_tasks, int latent_dim, int inter_dim);
+void nc_mxfp4_experts_gpu_grouped_i16(
+    const __nv_bfloat16* latent_in, int n_tokens, const GpuExpertGroup* d_groups, int n_groups, int n_tasks,
+    const int32_t* d_group_tok_ids, const float* d_group_weights, __nv_bfloat16* inter_scratch, float* latent_accum,
+    void* i16_scratch, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
@@ -356,6 +453,9 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
                     int nrows, int ncols, cudaStream_t stream);
 
 // Fast GPU argmax for greedy decoding
+// d_pkt (8 bytes) = {int32 argmax id, float top1 - top2 margin}; d_scratch: 64 floats.
+void nc_argmax_margin_f32(const float* logits, int V, int32_t* d_pkt, float* d_scratch, cudaStream_t stream,
+                          const int32_t* d_vocab_ids = nullptr, int32_t* d_out_id = nullptr);
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
@@ -377,6 +477,14 @@ struct NcRollbackDesc {
     unsigned long long bytes;
 };
 void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
+void nc_checkpoint_copy(const NcRollbackDesc* d_desc, int n_desc, size_t max_bytes, cudaStream_t stream);
+
+// Wave 3 S0 pre-verify stash: copies T rows of post-in_proj (q, k, v, decay, beta) into compact per-layer stash.
+void nc_gdp_stash_qkvdb(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                        const __nv_bfloat16* d, const __nv_bfloat16* b,
+                        __nv_bfloat16* q_dst, __nv_bfloat16* k_dst, __nv_bfloat16* v_dst,
+                        __nv_bfloat16* d_dst, __nv_bfloat16* b_dst,
+                        int T, int dq, int dk, int dv, int dd, int db, cudaStream_t stream);
 
 void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
                      const volatile uint32_t* d_abort_dev = nullptr,

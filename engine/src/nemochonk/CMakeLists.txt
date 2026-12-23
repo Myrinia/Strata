@@ -114,7 +114,27 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+
+# Image encoder on the CPU (--mmproj-cpu). Off by default, so that no other build needs OpenBLAS or OpenMP.
+option(NEMOCHONK_MMPROJ_CPU "Build the CPU image encoder (--mmproj-cpu): x86-64 with AVX2, GCC or Clang, OpenBLAS, OpenMP" OFF)
+if(NEMOCHONK_MMPROJ_CPU)
+  if(NOT _nc_is_x86 OR MSVC)
+    message(FATAL_ERROR "NEMOCHONK_MMPROJ_CPU needs an x86-64 CPU and GCC or Clang")
+  endif()
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  find_path(NC_CBLAS_INCLUDE_DIR cblas.h PATH_SUFFIXES openblas REQUIRED)
+  find_library(NC_OPENBLAS_LIBRARY openblas REQUIRED)
+  list(APPEND _nc_core_srcs nc_mmproj_cpu.cpp)
+  set_source_files_properties(nc_mmproj_cpu.cpp PROPERTIES
+                              COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;${OpenMP_CXX_FLAGS}"
+                              INCLUDE_DIRECTORIES "${NC_CBLAS_INCLUDE_DIR}")
+endif()
+
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
+if(NEMOCHONK_MMPROJ_CPU)
+  target_compile_definitions(nemochonk_core PUBLIC NC_HAVE_MMPROJ_CPU=1)
+  target_link_libraries(nemochonk_core PUBLIC ${NC_OPENBLAS_LIBRARY} OpenMP::OpenMP_CXX)
+endif()
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${_engine_root}/include
