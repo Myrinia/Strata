@@ -48,6 +48,8 @@ struct NcEngineOpts {
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    bool mmproj_cpu = false;            // --mmproj-cpu: run Pixtral vision encoder on CPU (0 VRAM)
+    int mmproj_max_edge = -1;           // --mmproj-max-edge N: cap longest image edge (-1 = auto: 560 on CPU, 0 = model default)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };

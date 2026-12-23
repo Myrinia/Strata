@@ -4457,7 +4457,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->suffix_synced_len = 0;
     }
     if (!opts.mmproj_path.empty()) {
-        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err, opts.mmproj_cpu, opts.cpu_threads, opts.mmproj_max_edge)) return false;
+        if (!opts.quiet) {
+            std::fprintf(stderr, "[nc] mmproj loaded (%s, max_edge=%d): %s\n", opts.mmproj_cpu ? "CPU" : "GPU", impl_->mmproj.max_edge(), opts.mmproj_path.c_str());
+        }
         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
