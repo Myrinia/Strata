@@ -1158,8 +1158,9 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
         err.clear();
+        const int32_t* layer_res = hits != nullptr ? (hits->d_res + l * hits->n_expert) : nullptr;
         ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
-                             s.ple.ready() ? &s.ple : nullptr);
+                             s.ple.ready() ? &s.ple : nullptr, 0, 0, layer_res, hits == nullptr);
         if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
         if (hits != nullptr) {
             // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.

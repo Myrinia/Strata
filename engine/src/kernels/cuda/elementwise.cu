@@ -542,7 +542,7 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
         ids_out[threadIdx.x] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        if (d_res == nullptr || id < -1 || id >= n_expert || (id >= 0 && d_res[id] < 0)) any_miss = 1;
     }
     if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
@@ -670,6 +670,90 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     rms_norm_weighted_kernel<<<grid, warps_per_block * 32, 0, (cudaStream_t) stream>>>(x, w, rows, cols, eps);
     check_launch("rms_norm_weighted");
     sync_if_needed(stream, "rms_norm_weighted");
+}
+
+namespace {
+__global__ void __launch_bounds__(64) k_moe_prune_cold(int32_t* __restrict__ ridx, float* __restrict__ rw,
+                                                       const int32_t* __restrict__ res_layer, int N, int top_k,
+                                                       int n_exp, float mass_thresh, int max_cold_per_tok) {
+    const int t = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (t >= N) return;
+    const int K = top_k <= 32 ? top_k : 32;
+    const int base = t * top_k;
+    float orig_sum = 0.0f;
+    int n_hot = 0;
+    int n_cold = 0;
+    int cold_idx[32];
+    bool keep[32];
+    for (int k = 0; k < K; ++k) {
+        keep[k] = false;
+        const int e = ridx[base + k];
+        if (e < 0 || e >= n_exp) continue;
+        orig_sum += rw[base + k];
+        if (res_layer != nullptr && res_layer[e] >= 0) {
+            ++n_hot;
+            keep[k] = true;
+        } else {
+            cold_idx[n_cold++] = k;
+        }
+    }
+    if (n_cold == 0) return;
+
+    const int eff_max_cold = (max_cold_per_tok > 0) ? max_cold_per_tok : K;
+    for (int i = 1; i < n_cold; ++i) {
+        const int cur_k = cold_idx[i];
+        const float cur_w = rw[base + cur_k];
+        int j = i - 1;
+        while (j >= 0) {
+            const int jk = cold_idx[j];
+            const float jw = rw[base + jk];
+            if (jw < cur_w || (jw == cur_w && jk > cur_k)) {
+                cold_idx[j + 1] = jk;
+                --j;
+            } else {
+                break;
+            }
+        }
+        cold_idx[j + 1] = cur_k;
+    }
+
+    const float inv_orig = (orig_sum > 1e-30f) ? (1.0f / orig_sum) : 0.0f;
+    bool any_dropped = false;
+    for (int c = 0; c < n_cold; ++c) {
+        const int k = cold_idx[c];
+        const float rel = rw[base + k] * inv_orig;
+        const bool k_keep = (n_hot == 0 && c == 0) || (c < eff_max_cold && rel >= mass_thresh);
+        keep[k] = k_keep;
+        if (!k_keep) any_dropped = true;
+    }
+
+    if (any_dropped) {
+        float kept_sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            if (keep[k]) kept_sum += rw[base + k];
+        }
+        const float renorm = (kept_sum > 1e-30f) ? (orig_sum / kept_sum) : 1.0f;
+        for (int k = 0; k < K; ++k) {
+            if (keep[k]) {
+                rw[base + k] *= renorm;
+            } else {
+                ridx[base + k] = -1;
+                rw[base + k] = 0.0f;
+            }
+        }
+    }
+}
+}  // namespace
+
+void moe_prune_cold(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int top_k, int n_exp,
+                    float mass_thresh, int max_cold_per_tok, void* stream) {
+    if (n_tok <= 0 || top_k <= 0 || n_exp <= 0 || !ids || !weights) return;
+    if (mass_thresh <= 0.0f && max_cold_per_tok <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((n_tok + 63) / 64);
+    k_moe_prune_cold<<<blocks, 64, 0, (cudaStream_t) stream>>>(
+        ids, weights, res_layer, n_tok, top_k, n_exp, mass_thresh, max_cold_per_tok);
+    check_launch("moe_prune_cold");
+    sync_if_needed(stream, "moe_prune_cold");
 }
 
 }  // namespace strata::kernels

@@ -12,6 +12,7 @@
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#include "strata/core/moe_cold_prune.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
@@ -4123,6 +4124,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         if (rs_on_ && G == 1 && n <= 16 && T <= 16)
             strata::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
+#if !defined(STRATA_GPU_METAL)
+        {
+            const auto& prune_cfg = strata::core::moe_cold_prune_config();
+            if (prune_cfg.active() && !ar_on() && peer_ == nullptr && remote_opt_ == nullptr) {
+                const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+                moe_prune_cold(ids_ + tb * K, w_ + tb * K, layer_res, n, (int) K, (int) g.n_expert,
+                               prune_cfg.mass_thresh, prune_cfg.max_cold_per_tok, cs);
+            }
+        }
+#endif
         if (tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
             strata::core::tail_skip_rank() > 0) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,

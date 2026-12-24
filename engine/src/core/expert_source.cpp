@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "strata/core/moe_cold_prune.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -5493,9 +5494,23 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     d.src->begin_layer(d.layers, ids, k);
 
+    const bool prune_on = strata::core::moe_cold_prune_config().active();
+    const bool graph_hits = d.host_res != nullptr;
+    const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
+    bool any_cpu_tok = false;
+    for (int64_t i = 0; i < k; ++i) {
+        const int64_t e = ids[i];
+        if (prune_on && e == -1) continue;
+        if (use_hits && e >= 0 && e < d.n_expert &&
+            (graph_hits ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0
+                        : d.is_hit[(size_t) i] != 0)) continue;
+        any_cpu_tok = true;
+        break;
+    }
+
     // Clause 1: rebuilt from `x_f` on EVERY call.  `x_f` is mapped pinned memory whose address never changes,
     // so anything cached against it would be layer 0's activation reused 48 times.
-    act_quant_q8_1(x_f, H, d.act);
+    if (any_cpu_tok) act_quant_q8_1(x_f, H, d.act);
 
     // ---- R4.2c: THE POOL'S HALF OF THE SPLIT.  **IT DOES NOT DECIDE ANYTHING - `Launch` ALREADY DID.**
     //
@@ -5505,8 +5520,6 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // computed the PREVIOUS layer's experts into this layer's rows: C1 went from mean KL 9.69e-02 to 1.03e+00.
     //
     // `njobs` indexes the JOB ARRAY and `i` indexes the OUTPUT - they are the same only when nothing is a hit.
-    const bool graph_hits = d.host_res != nullptr;
-    const bool use_hits = graph_hits || (d.hits_ready() && d.decided);
     int64_t njobs = 0;
 
     if (d.remote_count > 0) {
@@ -5515,9 +5528,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
             d.failed = true; d.fail = "remote experts: routing width exceeds 32"; return;
         }
         for (int64_t i = 0; i < k; ++i)
-            kind[i] = use_hits && ids[i] >= 0 && ids[i] < d.n_expert && (graph_hits
-                ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0
-                : d.is_hit[(size_t) i] != 0) ? 0 : -1;
+            kind[i] = (prune_on && ids[i] == -1) ? -2
+                    : (use_hits && ids[i] >= 0 && ids[i] < d.n_expert && (graph_hits
+                        ? d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] >= 0
+                        : d.is_hit[(size_t) i] != 0) ? 0 : -1);
         static thread_local std::string remote_error;
         for (int r = 0; r < d.remote_count; ++r)
             if (!d.remote[r]->begin(d.layers, x_f, ids, 1, k, kind, d.host_res, remote_error)) {
@@ -5527,6 +5541,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 
     for (int64_t i = 0; i < k; ++i) {
         const int64_t e = ids[i];
+        if (prune_on && e == -1) {
+            std::memset(out + (size_t) i * (size_t) n_embd, 0, (size_t) n_embd * sizeof(float));
+            continue;
+        }
         if (e < 0 || e >= d.n_expert) {
             d.failed = true;
             static thread_local char oor_buf[160];
@@ -5666,6 +5684,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
+    const bool prune_on = strata::core::moe_cold_prune_config().active();
     const int64_t n = n_tok * k;
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
@@ -5770,7 +5789,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             const int32_t e = ids[i0];
             int kd = -1;
             unsigned long long ptr = 0;
-            if (skip_d[q]) {                       // STRATA_ROUTE_TAIL_SKIP: neither copied nor computed
+            if (skip_d[q] || (prune_on && e == -1)) {                       // STRATA_ROUTE_TAIL_SKIP or pruned cold expert: neither copied nor computed
                 for (int64_t i = i0; i < n; ++i)
                     if (first_of[i] == i0) kind[i] = -2;
                 continue;
@@ -5918,6 +5937,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     } else {
         for (int64_t i = 0; i < n; ++i) {
             const int32_t e = ids[i];
+            if (prune_on && e == -1) { kind[i] = -2; continue; }
             kind[i] = (e >= 0 && e < d.n_expert && d.host_res != nullptr &&
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
@@ -6037,6 +6057,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (!first_pass && (e < 0 || e >= d.n_expert || kind[i] != -1 || !take(e, want)))
                 continue;   // a later batch: only the CPU entries of the experts that just landed
             if (first_pass && kind[i] == -1 && e >= 0 && e < d.n_expert && !take(e, 0)) continue;   // being read: a later batch
+            if (prune_on && e == -1) {
+                std::memset(row, 0, (size_t) H * sizeof(float));
+                continue;
+            }
             if (e < 0 || e >= d.n_expert) {
                 d.failed = true;
                 static thread_local char oor_buf[160];

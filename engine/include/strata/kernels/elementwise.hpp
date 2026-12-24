@@ -136,6 +136,12 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             void* stream);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+/// Opt-in cold-expert pruning: drops cold routed experts (`res_layer == nullptr || res_layer[e] < 0`) below
+/// per-token relative weight floor `mass_thresh` or beyond top `max_cold_per_tok` cold experts (keeping at least
+/// top-1 cold expert if a token has 0 hot experts), sets dropped slots to `ids = -1, weights = 0.0f`, and
+/// renormalizes surviving weights to preserve the token's original pre-pruning weight sum.
+void moe_prune_cold(int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, int top_k, int n_exp,
+                    float mass_thresh, int max_cold_per_tok, void* stream);
 /// SYCL: publishes launched or recorded while `on` store the payload with plain stores instead of uncached ones, for
 /// a caller that reads the payload only after the publishing kernel has ended (the stepped verify window).
 void doorbell_plain_payload(bool on);

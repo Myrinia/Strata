@@ -172,7 +172,8 @@ bool moe_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 /// The routing half: bf16 activation, the router GEMV, top-k, and the doorbell publish.  Ends with the ring
 /// rung, so a host that sees it knows `h_x_f`/`h_ids`/`h_weights` are in place.
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
-               const float* x, void* stream, std::string& err, const Doorbell* db = nullptr);
+               const float* x, void* stream, std::string& err, const Doorbell* db = nullptr,
+               const int32_t* res_layer = nullptr, bool prune_all_cold = false);
 /// The verify window's n tokens routed at once (see layer.cpp); bitwise per token what `moe_route` gives.
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err);
@@ -694,7 +695,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                      int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
                      const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
-                     int stage_prefix = 0);
+                     int stage_prefix = 0, const int32_t* res_layer = nullptr, bool prune_all_cold = false);
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                       const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,
